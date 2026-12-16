@@ -5,6 +5,7 @@ on:
       - 'main'
 jobs:
   checkversion:
+    if: github.repository == 'fdm-monster/fdm-monster'
     runs-on: ubuntu-latest
     outputs:
       foundServerVersion: ${{ steps.init.outputs.foundServerVersion }}
@@ -96,4 +97,3 @@ jobs:
           asset_path: dist-server-${{ env.RELEASE_TAG }}.zip
           asset_name: dist-server-${{ env.RELEASE_TAG }}.zip
           asset_content_type: application/zip
-

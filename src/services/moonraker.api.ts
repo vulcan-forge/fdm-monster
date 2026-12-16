@@ -10,7 +10,7 @@ import {
 } from "@/services/printer-api.interface";
 import { MoonrakerClient } from "@/services/moonraker/moonraker.client";
 import type { LoginDto } from "@/services/interfaces/login.dto";
-import { NotImplementedException } from "@/exceptions/runtime.exceptions";
+import { ConflictException, NotImplementedException } from "@/exceptions/runtime.exceptions";
 import { AxiosPromise } from "axios";
 import type { PrinterObjectsQueryDto } from "@/services/moonraker/dto/objects/printer-objects-query.dto";
 import { PrintStatsObject, WebhooksObject } from "@/services/moonraker/dto/objects/printer-object.types";
@@ -43,6 +43,43 @@ export class MoonrakerApi implements IPrinterApi {
 
   get login() {
     return this.printerLogin;
+  }
+
+  async clearErrors() {
+    const state = (await this.client.getServerInfo(this.login)).data.result.klippy_state;
+    if (state === "ready") {
+      const status = (
+        await this.client.getPrinterObjectsQuery<{ status: { print_stats: { state: string } } }>(this.login, {
+          print_stats: [],
+          webhooks: [],
+        })
+      ).data.result.status;
+      if (["printing", "paused"].includes(status.print_stats.state))
+        throw new ConflictException("Cannot clear Klipper errors during a running or paused job.");
+      return {
+        cleared: true,
+        message: "Klipper reports no active controller error. No restart was needed.",
+      };
+    }
+    if (!["shutdown", "error"].includes(state))
+      throw new ConflictException("Klipper is " + state + ". Check its connection before clearing errors.");
+    await this.client.postFirmwareRestart(this.login);
+    const deadline = Date.now() + 1e4;
+    for (let attempt = 0; attempt < 8 && Date.now() < deadline; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 1e3));
+      try {
+        if ((await this.client.getServerInfo(this.login)).data.result.klippy_state === "ready")
+          return {
+            cleared: true,
+            message: "Klipper confirmed it is ready after the firmware restart.",
+          };
+      } catch {}
+    }
+    return {
+      cleared: false,
+      message:
+        "Firmware restart was sent, but Klipper has not confirmed recovery. Check the printer error details; the physical cause may still be present.",
+    };
   }
 
   async getVersion() {

@@ -8,6 +8,7 @@ import { MoonrakerApi } from "@/services/moonraker.api";
 import { SettingsStore } from "@/state/settings.store";
 import { PrusaLinkApi } from "@/services/prusa-link/prusa-link.api";
 import { BambuApi } from "@/services/bambu.api";
+import { isConfiguredAmsPrinter } from "@/services/bambu/bambu-ams-scope";
 
 export const printerIdToken = "currentPrinterId";
 export const printerApiToken = "printerApi";
@@ -62,7 +63,7 @@ export const printerResolveMiddleware = (key = "id") => {
         case BambuType: {
           const bambuInstance = req.container.resolve<BambuApi>(DITokens.bambuApi);
           // Set printer ID so BambuApi can access the MQTT adapter from PrinterSocketStore
-          bambuInstance.setPrinterId(printerId);
+          bambuInstance.setPrinterId(printerId, isConfiguredAmsPrinter(scopedPrinter));
           req.container.register({
             [printerApiToken]: bambuEnabled ? asValue(bambuInstance) : asValue(undefined),
           });

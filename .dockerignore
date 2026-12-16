@@ -19,3 +19,4 @@
 /.all-contributorsrc
 /.whitesource
 /renovate.json
+!src/services/bed-check/BAMBUDDY-LICENSE.txt

@@ -26,6 +26,10 @@ import { FileStorageService } from "@/services/file-storage.service";
 import { copyFileSync, createReadStream, existsSync, unlinkSync } from "node:fs";
 import { PrintJobService } from "@/services/orm/print-job.service";
 import { extname } from "node:path";
+import { finished } from "node:stream/promises";
+import { PowerDispatchService } from "@/services/power-dispatch.service";
+import { assertPrintFilename } from "@/services/print-filename";
+import { bambuPrintOptionsSchema } from "@/services/bambu/bambu-print-options";
 
 @route(AppConstants.apiRoute + "/printer-files")
 @before([authenticate(), authorizeRoles([ROLES.ADMIN, ROLES.OPERATOR]), printerResolveMiddleware()])
@@ -40,6 +44,7 @@ export class PrinterFilesController {
     private readonly fileStorageService: FileStorageService,
     private readonly multerService: MulterService,
     private readonly printerThumbnailCache: PrinterThumbnailCache,
+    private readonly powerDispatchService: PowerDispatchService,
   ) {
     this.logger = loggerFactory(PrinterFilesController.name);
   }
@@ -73,13 +78,15 @@ export class PrinterFilesController {
   @before(permission(PERMS.PrinterFiles.Actions))
   async startPrintFile(req: Request, res: Response) {
     const { currentPrinterId } = getScopedPrinter(req);
-    const { filePath } = await validateInput(req.body, startPrintFileSchema);
-    const encodedFilePath = filePath.split("/").map(encodeURIComponent).join("/");
-    await this.printerApi.startPrint(encodedFilePath);
+    const { filePath, requestKey, printOptions } = await validateInput(req.body, startPrintFileSchema);
+    const result = await this.powerDispatchService.remote(
+      [{ printerId: currentPrinterId, path: filePath, ...(printOptions ? { printOptions } : {}) }],
+      requestKey,
+    );
 
-    this.logger.log(`Started print for printer ${currentPrinterId}`);
+    this.logger.log(`Print request ${result.status} for printer ${currentPrinterId}`);
 
-    res.send();
+    res.send(result);
   }
 
   @GET()
@@ -91,9 +98,10 @@ export class PrinterFilesController {
     const encodedFilePath = path.split("/").map(encodeURIComponent).join("/");
 
     const response = await this.printerApi.downloadFile(encodedFilePath);
-    res.setHeader("Content-Type", response.headers["content-type"]);
-    res.setHeader("Content-Length", response.headers["content-length"]);
-    res.setHeader("Content-Disposition", response.headers["content-disposition"]);
+    for (const header of ["content-type", "content-length", "content-disposition"]) {
+      const value = response.headers[header];
+      if (value != null) res.setHeader(header, String(value));
+    }
     if (response.headers["etag"]?.length) {
       res.setHeader("ETag", response.headers["etag"]);
     }
@@ -130,7 +138,12 @@ export class PrinterFilesController {
     const files = await this.multerService.multerLoadFileAsync(req, res, acceptedExtensions, true);
 
     // FormData has key-values with type string only
-    const { startPrint: startPrintString } = await validateInput(req.body, uploadFileSchema);
+    const {
+      startPrint: startPrintString,
+      clientUploadId,
+      printOptions: selectedOptions,
+    } = await validateInput(req.body, uploadFileSchema);
+    const printOptions = selectedOptions === undefined ? undefined : bambuPrintOptionsSchema.parse(selectedOptions);
     const startPrint = startPrintString === "true";
 
     if (!files?.length) {
@@ -147,17 +160,44 @@ export class PrinterFilesController {
     }
 
     const uploadedFile = files[0];
-    const token = this.multerService.startTrackingSession(uploadedFile, currentPrinterId);
+    try {
+      assertPrintFilename(uploadedFile.originalname);
+    } catch (error) {
+      this.multerService.clearUploadedFile(uploadedFile);
+      throw error;
+    }
+    if (startPrint) {
+      try {
+        res.send(
+          printOptions
+            ? await this.powerDispatchService.upload([currentPrinterId], uploadedFile, clientUploadId, undefined, [
+                { printerId: currentPrinterId, printOptions },
+              ])
+            : await this.powerDispatchService.upload([currentPrinterId], uploadedFile, clientUploadId),
+        );
+      } finally {
+        this.multerService.clearUploadedFile(uploadedFile);
+      }
+      return;
+    }
+    const token = this.multerService.startTrackingSession(uploadedFile, currentPrinterId, clientUploadId, true);
+    const uploadStream = createReadStream(uploadedFile.path);
 
     await this.printerApi
       .uploadFile({
-        stream: createReadStream(uploadedFile.path),
+        stream: uploadStream,
         fileName: uploadedFile.originalname,
         contentLength: uploadedFile.size,
         startPrint,
         uploadToken: token,
       })
+      .finally(async () => {
+        // A connection failure can occur before the stream opens. Close it before deleting its file.
+        uploadStream.destroy();
+        await finished(uploadStream, { cleanup: true }).catch(() => {});
+      })
       .catch((e) => {
+        this.multerService.finishTrackingSession(token, false, (e as Error)?.message || "Printer upload failed");
         try {
           this.multerService.clearUploadedFile(uploadedFile);
         } catch (e) {
@@ -301,7 +341,12 @@ export class PrinterFilesController {
       }
     }
 
-    res.send();
+    this.multerService.finishTrackingSession(token, true);
+    res.send({
+      uploaded: true,
+      printRequested: startPrint,
+      printStartConfirmed: startPrint && currentPrinter.printerType === BambuType,
+    });
   }
 
   private getAcceptedFileExtensions(printerType: number): string[] {

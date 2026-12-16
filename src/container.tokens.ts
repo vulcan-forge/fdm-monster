@@ -17,6 +17,13 @@ export const DITokens = {
   toadScheduler: "toadScheduler",
   eventEmitter2: "eventEmitter2",
   printerService: "printerService",
+  powerService: "powerService",
+  powerDispatchService: "powerDispatchService",
+  powerDispatchTask: "powerDispatchTask",
+  changeLogService: "changeLogService",
+  changeLogTask: "changeLogTask",
+  flowqFeederService: "flowqFeederService",
+  flowqFeederTask: "flowqFeederTask",
   printerTagService: "printerTagService",
   printerMaintenanceLogService: "printerMaintenanceLogService",
   floorPositionService: "floorPositionService",
@@ -70,6 +77,9 @@ export const DITokens = {
   // Caches
   printerCache: "printerCache",
   printerEventsCache: "printerEventsCache",
+  bedClearService: "bedClearService",
+  bedCheckService: "bedCheckService",
+  bedVisionProvider: "bedVisionProvider",
   printerThumbnailCache: "printerThumbnailCache",
   fileUploadTrackerCache: "fileUploadTrackerCache",
   // Tasks

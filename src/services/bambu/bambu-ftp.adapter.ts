@@ -122,7 +122,12 @@ export class BambuFtpAdapter {
     return join(storagePath, filename);
   }
 
-  async uploadFile(stream: Readable, remotePath: string, progressToken?: string): Promise<void> {
+  async uploadFile(
+    stream: Readable,
+    remotePath: string,
+    progressToken?: string,
+    contentLength?: number,
+  ): Promise<void> {
     this.ensureConnected();
 
     try {
@@ -130,15 +135,15 @@ export class BambuFtpAdapter {
         this.ftpClient!.trackProgress((info) => {
           this.eventEmitter2.emit(`${uploadProgressEvent(progressToken)}`, progressToken, {
             loaded: info.bytes,
-            total: info.bytesOverall,
+            total: contentLength,
+            progress: contentLength && contentLength > 0 ? Math.min(1, info.bytes / contentLength) : undefined,
+            phase: "transferring",
           });
         });
       }
 
       this.logger.log(`Uploading stream to ${remotePath}`);
       await this.ftpClient!.uploadFrom(stream, remotePath);
-
-      this.ftpClient!.trackProgress();
 
       if (progressToken) {
         this.eventEmitter2.emit(`${uploadDoneEvent(progressToken)}`, progressToken);
@@ -151,6 +156,8 @@ export class BambuFtpAdapter {
       }
       this.logger.error(`Upload failed for ${remotePath}:`, error);
       throw error;
+    } finally {
+      this.ftpClient?.trackProgress();
     }
   }
 

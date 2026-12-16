@@ -13,6 +13,8 @@ export interface Print {
 }
 
 export interface PrintData {
+  result?: string;
+  reason?: string;
   upload?: PrintUpload;
   nozzle_temper?: number;
   nozzle_target_temper?: number;
@@ -102,7 +104,7 @@ export interface PrintAmsData {
   id: string;
   humidity: string;
   temp: string;
-  tray: PrintTray[];
+  tray?: PrintTray[];
 }
 
 export interface PrintTray {

@@ -43,8 +43,8 @@ export class BatchCallController {
   @POST()
   @route("/reprint/execute")
   async batchReprintFiles(req: Request, res: Response) {
-    const { prints } = await validateInput(req.body, executeBatchRePrinterSchema);
-    const files = await this.batchCallService.batchReprintCalls(prints);
+    const { prints, requestKey } = await validateInput(req.body, executeBatchRePrinterSchema);
+    const files = await this.batchCallService.batchReprintCalls(prints, requestKey);
     res.send(files);
   }
 

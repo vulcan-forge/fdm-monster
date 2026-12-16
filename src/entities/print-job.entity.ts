@@ -9,6 +9,7 @@ import {
   UpdateDateColumn,
 } from "typeorm";
 import { Printer } from "@/entities/printer.entity";
+import type { BambuPrintOptions } from "@/services/bambu/bambu-print-options";
 
 // Job lifecycle states (printing/queue related only)
 export type PrintJobStatus =
@@ -34,6 +35,8 @@ export type AnalysisState =
 
 // Base metadata interface
 export interface BaseMetadata {
+  _dispatchAttemptId?: string;
+  bambuPrintOptions?: BambuPrintOptions;
   // File information
   fileName: string;
   fileFormat: FileFormatType;

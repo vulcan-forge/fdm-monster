@@ -1,6 +1,13 @@
 import nock from "nock";
 import { createStaticLogger } from "@/handlers/logging/static.logger";
 
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+// Each suite gets fresh bed-clearance, power, camera and upload state.
+process.env.MEDIA_PATH = mkdtempSync(join(tmpdir(), "fdmm-test-"));
+
 const vitestConsole = console;
 
 beforeAll(async () => {

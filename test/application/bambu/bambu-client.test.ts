@@ -10,7 +10,7 @@ let container: AwilixContainer;
 
 beforeAll(async () => {
   ({ container } = await setupTestApp(true));
-  await container.resolve(DITokens.settingsStore).loadSettings();
+  await container.resolve<import("@/state/settings.store").SettingsStore>(DITokens.settingsStore).loadSettings();
 });
 
 describe(BambuClient.name, () => {

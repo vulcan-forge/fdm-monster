@@ -11,6 +11,11 @@ import { PrinterSocketStore } from "@/state/printer-socket.store";
 import { SOCKET_STATE } from "@/shared/dtos/socket-state.type";
 import { API_STATE } from "@/shared/dtos/api-state.type";
 import { captureException } from "@sentry/node";
+import { PowerDispatchService } from "@/services/power-dispatch.service";
+import type { PowerAssessment } from "@/services/power/power.types";
+import { bambuPrintOptionsSchema, type BambuPrintOptions } from "@/services/bambu/bambu-print-options";
+import { ConflictException } from "@/exceptions/runtime.exceptions";
+import { assertPrintFilename } from "./print-filename";
 
 export interface QueuedJob {
   id: number;
@@ -22,8 +27,25 @@ export interface QueuedJob {
   createdAt: Date;
 }
 
+export interface QueueSubmissionOutcome {
+  bedCheckBlocked?: boolean;
+  inspectionId?: string;
+  result?: string;
+  reason?: string;
+  powerBlocked?: boolean;
+  attemptId?: string;
+  message?: string;
+  started?: boolean;
+  scheduled?: boolean;
+  assessment?: PowerAssessment;
+}
+
+export interface QueueProcessOutcome extends QueueSubmissionOutcome {
+  nextJob: PrintJob;
+}
+
 export interface IPrintQueueService {
-  addToQueue(printerId: number, jobId: number, position?: number): Promise<void>;
+  addToQueue(printerId: number, jobId: number, position?: number, printOptions?: BambuPrintOptions): Promise<void>;
 
   removeFromQueue(jobId: number): Promise<void>;
 
@@ -37,7 +59,12 @@ export interface IPrintQueueService {
 
   clearQueue(printerId: number): Promise<void>;
 
-  processQueue(printerId: number): Promise<PrintJob | null>;
+  processQueue(
+    printerId: number,
+    requestKey?: string,
+    printOptions?: BambuPrintOptions,
+    expectedJobId?: number,
+  ): Promise<QueueProcessOutcome | null>;
 }
 
 /**
@@ -56,6 +83,7 @@ export class PrintQueueService implements IPrintQueueService {
     private readonly printerApiFactory: PrinterApiFactory,
     private readonly fileStorageService: FileStorageService,
     private readonly printerSocketStore: PrinterSocketStore,
+    private readonly powerDispatchService: PowerDispatchService,
   ) {
     this.printJobRepository = typeormService.getDataSource().getRepository(PrintJob);
     this.printerRepository = typeormService.getDataSource().getRepository(Printer);
@@ -106,13 +134,24 @@ export class PrintQueueService implements IPrintQueueService {
     return { connected: true };
   }
 
-  async addToQueue(printerId: number, jobId: number, position?: number): Promise<void> {
+  async addToQueue(
+    printerId: number,
+    jobId: number,
+    position?: number,
+    printOptions?: BambuPrintOptions,
+  ): Promise<void> {
     const job = await this.printJobRepository.findOne({ where: { id: jobId } });
     if (!job) {
       throw new Error(`Print job ${jobId} not found`);
     }
 
+    assertPrintFilename(job.fileName);
     this.ensurePrinterAssignment(job, printerId);
+    if (printOptions)
+      job.metadata = {
+        ...job.metadata,
+        bambuPrintOptions: bambuPrintOptionsSchema.parse(printOptions),
+      } as typeof job.metadata;
 
     if (position === undefined || position === null) {
       const maxPosition = await this.getMaxQueuePosition(printerId);
@@ -139,6 +178,7 @@ export class PrintQueueService implements IPrintQueueService {
       throw new Error(`Print job ${jobId} not found`);
     }
 
+    await this.powerDispatchService.cancelSourceJob(jobId);
     const printerId = job.printerId;
     const oldPosition = job.queuePosition;
 
@@ -227,6 +267,10 @@ export class PrintQueueService implements IPrintQueueService {
       },
     });
 
+    // A queued print may also have a durable deferred attempt. Cancel it before
+    // changing the queue so a removed job cannot later start unattended.
+    for (const job of jobs) await this.powerDispatchService.cancelSourceJob(job.id);
+
     for (const job of jobs) {
       job.status = "PENDING";
       job.queuePosition = null;
@@ -237,8 +281,17 @@ export class PrintQueueService implements IPrintQueueService {
     this.eventEmitter2.emit("printQueue.cleared", { printerId });
   }
 
-  async processQueue(printerId: number): Promise<PrintJob | null> {
+  async processQueue(
+    printerId: number,
+    requestKey?: string,
+    printOptions?: BambuPrintOptions,
+    expectedJobId?: number,
+  ): Promise<QueueProcessOutcome | null> {
     const nextJob = await this.getNextInQueue(printerId);
+    if (expectedJobId !== undefined && nextJob?.id !== expectedJobId)
+      throw new ConflictException(
+        "The next queued job changed while filament was being selected. Choose the job again; nothing was started.",
+      );
 
     if (!nextJob) {
       this.logger.log(`No jobs in queue for printer ${printerId}`);
@@ -247,14 +300,8 @@ export class PrintQueueService implements IPrintQueueService {
 
     this.logger.log(`Processing queue: next job is ${nextJob.id} (${nextJob.fileName})`);
 
-    this.eventEmitter2.emit("printQueue.processNext", {
-      printerId,
-      jobId: nextJob.id,
-      fileName: nextJob.fileName,
-      fileStorageId: nextJob.fileStorageId,
-    });
-
-    return nextJob;
+    const outcome = await this.submitToPrinter(printerId, nextJob.id, requestKey, printOptions);
+    return { ...outcome, nextJob };
   }
 
   private ensurePrinterAssignment(job: PrintJob, printerId: number): void {
@@ -295,34 +342,37 @@ export class PrintQueueService implements IPrintQueueService {
       .execute();
   }
 
-  async submitToPrinter(printerId: number, jobId: number): Promise<void> {
+  async submitToPrinter(
+    printerId: number,
+    jobId: number,
+    requestKey?: string,
+    printOptions?: BambuPrintOptions,
+  ): Promise<QueueSubmissionOutcome> {
     const job = await this.printJobRepository.findOne({ where: { id: jobId } });
 
     if (!job) {
       throw new Error(`Print job ${jobId} not found`);
     }
 
+    assertPrintFilename(job.fileName);
+    const wasUnassigned = job.printerId === null || job.printerId === undefined;
     this.ensurePrinterAssignment(job, printerId);
+    if (wasUnassigned) await this.printJobRepository.save(job);
 
-    const queuePosition = job.queuePosition;
-    if (job.queuePosition !== null) {
-      const oldPosition = job.queuePosition;
-      job.queuePosition = null;
-      await this.compactQueuePositions(printerId, oldPosition);
-    }
-
-    job.status = "PRINTING";
-    job.startedAt = new Date();
-    await this.printJobRepository.save(job);
-
-    this.logger.log(`Submitting job ${jobId} (${job.fileName}) to printer ${printerId}`);
-    this.eventEmitter2.emit("printQueue.jobSubmitted", {
-      printerId,
-      jobId: job.id,
-      fileName: job.fileName,
-      fileStorageId: job.fileStorageId,
-      queuePosition,
-    });
+    if (!job.fileStorageId) throw new Error("The job has no retained G-code file.");
+    // Dispatch owns the original job's lifecycle, including a delayed start.
+    // No queue mutation or optimistic PRINTING state occurs before confirmation.
+    const selected = printOptions ?? job.metadata?.bambuPrintOptions;
+    if (selected)
+      return await this.powerDispatchService.stored(
+        printerId,
+        job.fileStorageId,
+        job.fileName,
+        requestKey,
+        jobId,
+        bambuPrintOptionsSchema.parse(selected),
+      );
+    return await this.powerDispatchService.stored(printerId, job.fileStorageId, job.fileName, requestKey, jobId);
   }
 
   private async handleJobSubmission(
@@ -338,45 +388,22 @@ export class PrintQueueService implements IPrintQueueService {
       if (!fileStorageId) {
         throw new Error(`Job ${jobId} has no fileStorageId - cannot submit to printer`);
       }
-      const printerApi = this.printerApiFactory.getById(printerId);
-
-      const fileSize = this.fileStorageService.getFileSize(fileStorageId);
-      const fileStream = this.fileStorageService.readFileStream(fileStorageId);
-
-      this.logger.log(`Uploading file ${fileName} to printer ${printerId} and starting print`);
-      await printerApi.uploadFile({
-        stream: fileStream,
-        fileName,
-        contentLength: fileSize,
-        startPrint: true,
-      });
+      const record = await this.printJobRepository.findOne({ where: { id: jobId } });
+      const selected = record?.metadata?.bambuPrintOptions;
+      const outcome: QueueSubmissionOutcome = selected
+        ? await this.powerDispatchService.stored(
+            printerId,
+            fileStorageId,
+            fileName,
+            undefined,
+            jobId,
+            bambuPrintOptionsSchema.parse(selected),
+          )
+        : await this.powerDispatchService.stored(printerId, fileStorageId, fileName, undefined, jobId);
+      if (outcome.powerBlocked || outcome.bedCheckBlocked) return;
       this.logger.log(`Successfully submitted job ${jobId} to printer ${printerId}`);
-
-      if (queuePosition !== null && queuePosition !== undefined) {
-        const job = await this.printJobRepository.findOne({ where: { id: jobId } });
-        if (job?.queuePosition === queuePosition) {
-          job.queuePosition = null;
-          await this.printJobRepository.save(job);
-          await this.compactQueuePositions(printerId, queuePosition);
-          this.logger.log(`Removed job ${jobId} from queue after successful submission`);
-        }
-      }
     } catch (error) {
       this.logger.error(`Failed to submit job ${jobId} to printer ${printerId}`, error);
-
-      try {
-        const job = await this.printJobRepository.findOne({ where: { id: jobId } });
-        if (job) {
-          job.status = "FAILED";
-          job.statusReason = `Print submission failed: ${error instanceof Error ? error.message : "Unknown error"}`;
-          job.endedAt = new Date();
-          await this.printJobRepository.save(job);
-          this.logger.log(`Updated job ${jobId} status to FAILED (still in queue for retry)`);
-        }
-      } catch (updateError) {
-        this.logger.error(`Failed to update job ${jobId} status after submission error`, updateError);
-      }
-
       throw error;
     }
   }

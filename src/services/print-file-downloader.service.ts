@@ -88,9 +88,10 @@ export class PrintFileDownloaderService {
         this.logger.error(`Failed to download file from printer: ${downloadError}`);
 
         // Mark job as failed analysis
-        job.analysisState = "FAILED";
-        job.statusReason = `File download failed: ${downloadError instanceof Error ? downloadError.message : "Unknown error"}`;
-        await this.printJobService.printJobRepository.save(job);
+        await this.printJobService.printJobRepository.update(jobId, {
+          analysisState: "FAILED",
+          statusReason: `File download failed: ${downloadError instanceof Error ? downloadError.message : "Unknown error"}`,
+        });
         return;
       }
 
@@ -185,17 +186,19 @@ export class PrintFileDownloaderService {
           this.logger.log(`Saved metadata JSON for ${fileStorageId}`);
         }
 
-        job.fileStorageId = fileStorageId;
-        job.fileHash = fileHash;
-        job.fileSize = fileBuffer.length;
-        job.fileFormat = metadata.fileFormat;
-        job.metadata = metadata;
-        job.analysisState = "ANALYZED";
-        job.analyzedAt = new Date();
-        await this.printJobService.printJobRepository.save(job);
+        // The printer can finish while its file is being downloaded or analyzed.
+        await this.printJobService.printJobRepository.update(jobId, {
+          fileStorageId,
+          fileHash,
+          fileSize: fileBuffer.length,
+          fileFormat: metadata.fileFormat,
+          metadata,
+          analysisState: "ANALYZED",
+          analyzedAt: new Date(),
+        });
 
         this.logger.log(
-          `Successfully processed downloaded file for job ${jobId}: storageId=${fileStorageId}, analysisState=${job.analysisState}`,
+          `Successfully processed downloaded file for job ${jobId}: storageId=${fileStorageId}, analysisState=ANALYZED`,
         );
       } finally {
         try {
@@ -209,12 +212,10 @@ export class PrintFileDownloaderService {
       captureException(error);
 
       try {
-        const job = await this.printJobService.printJobRepository.findOne({ where: { id: jobId } });
-        if (job) {
-          job.analysisState = "FAILED";
-          job.statusReason = `File download/analysis failed: ${error instanceof Error ? error.message : "Unknown error"}`;
-          await this.printJobService.printJobRepository.save(job);
-        }
+        await this.printJobService.printJobRepository.update(jobId, {
+          analysisState: "FAILED",
+          statusReason: `File download/analysis failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        });
       } catch (updateError) {
         this.logger.error(`Failed to mark job ${jobId} as failed`, updateError);
       }

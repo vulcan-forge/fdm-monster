@@ -1,3 +1,4 @@
+import nock from "nock";
 import { AppConstants } from "@/server.constants";
 import { setupTestApp } from "../test-server";
 import { createTestPrinter } from "./test-data/create-printer";
@@ -43,8 +44,19 @@ describe(BatchCallController.name, () => {
   });
 
   it("should allow POST to execute batch reprint for printer files", async () => {
-    const printer = await createTestPrinter(request);
-    const printer2 = await createTestPrinter(request);
+    const printer = await createTestPrinter(request, true);
+    const printer2 = await createTestPrinter(request, true);
+    for (const file of ["file.gcode", "file2.gcode"]) {
+      nock(printer.printerURL)
+        .get("/downloads/files/local/" + file)
+        .reply(200, "; fixture");
+      nock(printer.printerURL)
+        .post("/api/files/local")
+        .reply(200, { files: { local: { path: file, name: file } } });
+      nock(printer.printerURL)
+        .post("/api/files/local/" + file)
+        .reply(200);
+    }
     const response = await request.post(executeBatchReprintRoute).send({
       prints: [
         {

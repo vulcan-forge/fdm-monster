@@ -1,4 +1,11 @@
 import { Octokit } from "octokit";
+import { PowerService } from "./services/power/power.service";
+import { PowerDispatchService } from "./services/power-dispatch.service";
+import { PowerDispatchTask } from "./tasks/power-dispatch.task";
+import { ChangeLogService } from "./services/change-log/change-log.service";
+import { ChangeLogTask } from "./tasks/change-log.task";
+import { FlowqFeederService } from "./services/flowq/flowq-feeder.service";
+import { FlowqFeederTask } from "./tasks/flowq-feeder.task";
 import { asClass, asFunction, asValue, createContainer, InjectionMode } from "awilix";
 import { ToadScheduler } from "toad-scheduler";
 import { DITokens } from "./container.tokens";
@@ -69,6 +76,9 @@ import { BambuApi } from "@/services/bambu.api";
 import { PrintQueueService } from "@/services/print-queue.service";
 import { FileStorageService } from "@/services/file-storage.service";
 import { PrintJobService } from "@/services/orm/print-job.service";
+import { BedClearService } from "@/services/bed-clear.service";
+import { BedCheckService } from "@/services/bed-check/bed-check.service";
+import { BedVisionProvider } from "@/services/bed-check/vision.provider";
 import { FileAnalysisService } from "@/services/file-analysis.service";
 import { PrintJobAnalysisTask } from "@/tasks/print-job-analysis.task";
 import { PrintFileDownloaderService } from "@/services/print-file-downloader.service";
@@ -92,6 +102,13 @@ export function configureContainer() {
 
     // V1.6.0 capable services
     [di.typeormService]: asClass(TypeormService).singleton(),
+    [di.powerService]: asClass(PowerService).singleton(),
+    [di.powerDispatchService]: asClass(PowerDispatchService).singleton(),
+    [di.powerDispatchTask]: asClass(PowerDispatchTask).singleton(),
+    [di.changeLogService]: asClass(ChangeLogService).singleton(),
+    [di.changeLogTask]: asClass(ChangeLogTask).singleton(),
+    [di.flowqFeederService]: asClass(FlowqFeederService).singleton(),
+    [di.flowqFeederTask]: asClass(FlowqFeederTask).singleton(),
     [di.settingsService]: asClass(SettingsService),
     [di.floorService]: asClass(FloorService).singleton(),
     [di.floorPositionService]: asClass(FloorPositionService).singleton(),
@@ -167,6 +184,9 @@ export function configureContainer() {
     [di.printerSocketStore]: asClass(PrinterSocketStore).singleton(),
     [di.testPrinterSocketStore]: asClass(TestPrinterSocketStore).singleton(),
     [di.printJobService]: asClass(PrintJobService).singleton(),
+    [di.bedClearService]: asClass(BedClearService).singleton(),
+    [di.bedCheckService]: asClass(BedCheckService).singleton(),
+    [di.bedVisionProvider]: asClass(BedVisionProvider).singleton(),
     [di.printQueueService]: asClass(PrintQueueService).singleton(),
     [di.fileStorageService]: asClass(FileStorageService).singleton(),
     [di.fileAnalysisService]: asClass(FileAnalysisService).singleton(),

@@ -17,7 +17,15 @@ export default defineConfig({
   },
   fmt: {
     printWidth: 120,
-    ignorePatterns: ["**/*.yml", "**/*.yaml", "**/*.md", "**/*.json", ".all-contributorsrc"],
+    ignorePatterns: [
+      "farm/client/**",
+      ".build/**",
+      "**/*.yml",
+      "**/*.yaml",
+      "**/*.md",
+      "**/*.json",
+      ".all-contributorsrc",
+    ],
   },
   staged: {
     "*": "vp check --fix",
@@ -28,16 +36,20 @@ export default defineConfig({
     },
   },
   pack: {
-    entry: ["src/**/*.ts", "!src/**/*.test.ts", "!src/**/*.spec.ts"],
+    entry: ["src/**/*.ts", "src/**/*.js", "!src/**/*.test.ts", "!src/**/*.spec.ts"],
     platform: "node",
     unbundle: true,
     fixedExtension: false,
     outDir: "dist",
     sourcemap: true,
     plugins: [controllersPlugin()],
-    deps: {
-      skipNodeModulesBundle: true,
-    },
+    copy: [
+      {
+        from: ["src/services/bed-check/vision-analyzer.py", "src/services/bed-check/BAMBUDDY-*"],
+        to: "dist/services/bed-check",
+      },
+      { from: "src/services/change-log/change-log.seed.json", to: "dist/services/change-log" },
+    ],
     onSuccess: process.env.START_SERVER === "true" ? "node --enable-source-maps dist/index.js" : undefined,
   },
   ssr: {
@@ -57,6 +69,6 @@ export default defineConfig({
       include: ["src/**/*.ts"],
       exclude: ["**/node_modules/**", "test/**", "coverage/**", "docker/**", "media/**", "setups/**"],
     },
-    exclude: ["**/node_modules/**", "**/dist/**", "**/coverage/**", "setups/**"],
+    exclude: ["**/.build/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", "setups/**"],
   },
 });

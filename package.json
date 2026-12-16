@@ -35,6 +35,7 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "vp pack",
+    "build:farm": "vp pack && node farm/build-client.mjs",
     "dev": "cross-env NODE_ENV=development START_SERVER=true vp pack --watch",
     "start": "cross-env NODE_ENV=production node dist/index.js",
     "format": "vp fmt --write",

@@ -10,7 +10,10 @@ import { PrinterCache } from "@/state/printer.cache";
 import type { ILoggerFactory } from "@/handlers/logger-factory";
 import { LoggerService } from "@/handlers/logger";
 import { ParamId } from "@/middleware/param-converter.middleware";
-import { NotFoundException } from "@/exceptions/runtime.exceptions";
+import { ConflictException, NotFoundException } from "@/exceptions/runtime.exceptions";
+import { bambuPrintOptionsSchema } from "@/services/bambu/bambu-print-options";
+import { z } from "zod";
+import { assertPrintFilename } from "@/services/print-filename";
 
 @route(AppConstants.apiRoute + "/print-queue")
 @before([authenticate(), authorizeRoles([ROLES.ADMIN, ROLES.OPERATOR])])
@@ -93,7 +96,9 @@ export class PrintQueueController {
     const position = req.body.position === undefined ? undefined : Number.parseInt(req.body.position);
 
     try {
-      await this.printQueueService.addToQueue(printerId, jobId, position);
+      const printOptions =
+        req.body.printOptions === undefined ? undefined : bambuPrintOptionsSchema.parse(req.body.printOptions);
+      await this.printQueueService.addToQueue(printerId, jobId, position, printOptions);
       const queue = await this.printQueueService.getQueue(printerId);
 
       res.send({
@@ -105,8 +110,8 @@ export class PrintQueueController {
       });
     } catch (error) {
       this.logger.error(`Failed to add job ${jobId} to queue: ${error}`);
-      res.status(500).send({
-        error: "Failed to add to queue",
+      res.status(error instanceof ConflictException ? 409 : 500).send({
+        error: error instanceof ConflictException ? error.message : "Failed to add to queue",
         message: error instanceof Error ? error.message : "Unknown error",
       });
     }
@@ -157,8 +162,8 @@ export class PrintQueueController {
       });
     } catch (error) {
       this.logger.error(`Failed to clear queue for printer ${printerId}: ${error}`);
-      res.status(500).send({
-        error: "Failed to clear queue",
+      res.status(error instanceof ConflictException ? 409 : 500).send({
+        error: error instanceof ConflictException ? error.message : "Failed to clear queue",
         message: error instanceof Error ? error.message : "Unknown error",
       });
     }
@@ -183,8 +188,8 @@ export class PrintQueueController {
       });
     } catch (error) {
       this.logger.error(`Failed to remove job ${jobId} from queue: ${error}`);
-      res.status(500).send({
-        error: "Failed to remove from queue",
+      res.status(error instanceof ConflictException ? 409 : 500).send({
+        error: error instanceof ConflictException ? error.message : "Failed to remove from queue",
         message: error instanceof Error ? error.message : "Unknown error",
       });
     }
@@ -216,9 +221,17 @@ export class PrintQueueController {
     const printerId = req.local.printerId;
 
     try {
-      const nextJob = await this.printQueueService.processQueue(printerId);
+      const printOptions =
+        req.body?.printOptions === undefined ? undefined : bambuPrintOptionsSchema.parse(req.body.printOptions);
+      const expectedJobId = z.number().int().positive().optional().parse(req.body?.expectedJobId);
+      const outcome = await this.printQueueService.processQueue(
+        printerId,
+        req.body?.requestKey,
+        printOptions,
+        expectedJobId,
+      );
 
-      if (!nextJob) {
+      if (!outcome) {
         res.send({
           message: "Queue is empty",
           printerId,
@@ -227,15 +240,20 @@ export class PrintQueueController {
         return;
       }
 
+      if (outcome.powerBlocked || outcome.bedCheckBlocked) {
+        res.send({ ...outcome, printerId, jobId: outcome.nextJob.id });
+        return;
+      }
+
       res.send({
-        message: "Processing next job in queue",
+        ...outcome,
+        message: outcome.message || "Processing next job in queue",
         printerId,
-        nextJob,
       });
     } catch (error) {
       this.logger.error(`Failed to process queue for printer ${printerId}: ${error}`);
-      res.status(500).send({
-        error: "Failed to process queue",
+      res.status(error instanceof ConflictException ? 409 : 500).send({
+        error: error instanceof ConflictException ? error.message : "Failed to process queue",
         message: error instanceof Error ? error.message : "Unknown error",
       });
     }
@@ -266,13 +284,14 @@ export class PrintQueueController {
       }
 
       const printer = await this.printerCache.getCachedPrinterOrThrowAsync(printerId);
-
-      const job = await this.printJobService.createPendingJob(
-        printerId,
-        metadata._originalFileName || metadata.fileName || "Unknown",
-        metadata,
-        printer.name,
-      );
+      const fileName = metadata._originalFileName || metadata.fileName || "Unknown";
+      assertPrintFilename(fileName);
+      const job = await this.printJobService.createPendingJob(printerId, fileName, metadata, printer.name);
+      if (req.body.printOptions !== undefined)
+        job.metadata = {
+          ...job.metadata,
+          bambuPrintOptions: bambuPrintOptionsSchema.parse(req.body.printOptions),
+        } as typeof job.metadata;
 
       job.fileStorageId = fileStorageId;
       job.fileHash = metadata._fileHash;
@@ -306,7 +325,8 @@ export class PrintQueueController {
       });
     } catch (error) {
       this.logger.error(`Failed to create job from file ${fileStorageId}: ${error}`);
-      res.status(500).send({ error: "Failed to create job from file" });
+      if (error instanceof ConflictException) res.status(409).send({ error: error.message, message: error.message });
+      else res.status(500).send({ error: "Failed to create job from file" });
     }
   }
 
@@ -318,17 +338,29 @@ export class PrintQueueController {
     const jobId = req.local.jobId;
 
     try {
-      await this.printQueueService.submitToPrinter(printerId, jobId);
+      const printOptions =
+        req.body?.printOptions === undefined ? undefined : bambuPrintOptionsSchema.parse(req.body.printOptions);
+      const outcome = await this.printQueueService.submitToPrinter(
+        printerId,
+        jobId,
+        req.body?.requestKey,
+        printOptions,
+      );
+      if (outcome?.powerBlocked || outcome?.bedCheckBlocked) {
+        res.send({ ...outcome, printerId, jobId });
+        return;
+      }
 
       res.send({
-        message: "Job submitted to printer for printing",
+        ...outcome,
+        message: outcome.message || "Job submitted to printer for printing",
         printerId,
         jobId,
       });
     } catch (error) {
       this.logger.error(`Failed to submit job ${jobId} to printer ${printerId}: ${error}`);
-      res.status(500).send({
-        error: "Failed to submit job to printer",
+      res.status(error instanceof ConflictException ? 409 : 500).send({
+        error: error instanceof ConflictException ? error.message : "Failed to submit job to printer",
         message: error instanceof Error ? error.message : "Unknown error",
       });
     }

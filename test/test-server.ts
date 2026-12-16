@@ -43,23 +43,29 @@ export async function setupTestApp(
   await settingsStore.loadSettings();
   await settingsStore.setExperimentalMoonrakerSupport(true);
 
-  const serverHost = container.resolve(DITokens.serverHost);
+  const serverHost = container.resolve<import("@/server.host").ServerHost>(DITokens.serverHost);
   await serverHost.boot(httpServer, quickBoot, false);
 
   if (!skipWizardCompletion) {
     await settingsStore.setWizardCompleted(AppConstants.currentWizardVersion);
   }
   await settingsStore.setLoginRequired(false);
-  await container.resolve(DITokens.permissionService).syncPermissions();
-  await container.resolve(DITokens.roleService).syncRoles();
+  await container
+    .resolve<import("@/services/orm/permission.service").PermissionService>(DITokens.permissionService)
+    .syncPermissions();
+  await container.resolve<import("@/services/orm/role.service").RoleService>(DITokens.roleService).syncRoles();
 
   // Ensure file storage directories exist (needed for file upload tests)
-  const fileStorageService = container.resolve(DITokens.fileStorageService);
+  const fileStorageService = container.resolve<import("@/services/file-storage.service").FileStorageService>(
+    DITokens.fileStorageService,
+  );
   await fileStorageService.ensureStorageDirectories();
 
   if (loadPrinterStore) {
     // Requires (in-memory) database connection, so its optional
-    const printerSocketStore = container.resolve(DITokens.printerSocketStore);
+    const printerSocketStore = container.resolve<import("@/state/printer-socket.store").PrinterSocketStore>(
+      DITokens.printerSocketStore,
+    );
     await printerSocketStore.loadPrinterSockets();
   }
 

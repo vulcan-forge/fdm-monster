@@ -1,4 +1,5 @@
 import { DITokens } from "@/container.tokens";
+import { PowerDispatchService } from "@/services/power-dispatch.service";
 import { AppConstants } from "@/server.constants";
 import { LoggerService } from "@/handlers/logger";
 import { TaskManagerService } from "@/services/task-manager.service";
@@ -37,6 +38,7 @@ export class BootTask implements TaskService {
     private readonly printerThumbnailCache: PrinterThumbnailCache,
     private readonly printFileDownloaderService: PrintFileDownloaderService,
     private readonly fileStorageService: FileStorageService,
+    private readonly powerDispatchService: PowerDispatchService,
   ) {
     this.logger = loggerFactory(BootTask.name);
   }
@@ -93,6 +95,7 @@ export class BootTask implements TaskService {
     this.multerService.clearUploadsFolder();
     this.logger.log("Loading printer sockets");
     await this.printerSocketStore.loadPrinterSockets(); // New sockets
+    await this.powerDispatchService.initialize();
     this.logger.log("Loading floor store");
     await this.floorStore.loadStore();
     this.logger.log("Loading printer thumbnail cache");

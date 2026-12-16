@@ -1,4 +1,5 @@
-import { Repository } from "typeorm";
+import { In, Repository } from "typeorm";
+import { BedClearService } from "@/services/bed-clear.service";
 import { PrintJob, PrintJobMetadata } from "@/entities/print-job.entity";
 import EventEmitter2 from "eventemitter2";
 import type { ILoggerFactory } from "@/handlers/logger-factory";
@@ -36,9 +37,12 @@ export interface PrintJobProgressEvent {
 export interface PrintJobCompletedEvent {
   jobId: number;
   printerId: number;
+  printerName: string | null;
   fileName: string;
-  actualTimeSeconds: number;
-  estimatedTimeSeconds?: number;
+  /** Null when reconnecting to a job that already ended. */
+  observedAt: number | null;
+  actualTimeSeconds: number | null;
+  estimatedTimeSeconds?: number | null;
 }
 
 export interface PrintJobFailedEvent {
@@ -65,7 +69,7 @@ export interface IPrintJobService {
     currentLayer?: number,
     totalLayers?: number,
   ): Promise<PrintJob | null>;
-  handlePrintCompleted(printerId: number, fileName?: string): Promise<PrintJob | null>;
+  handlePrintCompleted(printerId: number, fileName?: string, observedAt?: number | null): Promise<PrintJob | null>;
   handlePrintFailed(printerId: number, reason: string, fileName?: string): Promise<PrintJob | null>;
   handlePrintCancelled(printerId: number, reason?: string): Promise<PrintJob | null>;
   handlePrintPaused(printerId: number): Promise<PrintJob | null>;
@@ -83,7 +87,7 @@ export interface IPrintJobService {
     currentLayer?: number,
     totalLayers?: number,
   ): Promise<PrintJob | null>;
-  markFinished(printerId: number, fileName: string): Promise<PrintJob | null>;
+  markFinished(printerId: number, fileName: string, observedAt?: number | null): Promise<PrintJob | null>;
   markFailed(printerId: number, fileName: string, reason: string): Promise<PrintJob | null>;
   updateJobMetadata(printerId: number, fileName: string, partialMetadata: Partial<PrintJobMetadata>): Promise<void>;
 
@@ -104,6 +108,7 @@ export interface IPrintJobService {
     fileName: string,
     metadata: PrintJobMetadata,
     printerName?: string,
+    dispatchAttemptId?: string,
   ): Promise<PrintJob>;
 
   // File download and analysis
@@ -128,7 +133,12 @@ export class PrintJobService implements IPrintJobService {
   eventEmitter2: EventEmitter2;
   private readonly logger;
 
-  constructor(loggerFactory: ILoggerFactory, typeormService: TypeormService, eventEmitter2: EventEmitter2) {
+  constructor(
+    loggerFactory: ILoggerFactory,
+    typeormService: TypeormService,
+    eventEmitter2: EventEmitter2,
+    private readonly bedClearService: BedClearService,
+  ) {
     this.printJobRepository = typeormService.getDataSource().getRepository(PrintJob);
     this.eventEmitter2 = eventEmitter2;
     this.logger = loggerFactory(PrintJobService.name);
@@ -157,7 +167,12 @@ export class PrintJobService implements IPrintJobService {
     // Status remains unchanged - analysis state is separate from job status
     job.fileFormat = metadata.fileFormat;
 
-    await this.printJobRepository.save(job);
+    await this.printJobRepository.update(job.id, {
+      metadata,
+      analysisState: job.analysisState,
+      analyzedAt: job.analyzedAt,
+      fileFormat: job.fileFormat,
+    });
 
     this.eventEmitter2.emit("printJob.analyzed", {
       jobId: job.id,
@@ -282,12 +297,16 @@ export class PrintJobService implements IPrintJobService {
   }
 
   async handlePrintProgress(printerId: number, progress: number): Promise<PrintJob | null> {
+    return this.markProgress(printerId, undefined, progress);
+  }
+
+  async markProgress(printerId: number, fileName: string | undefined, progress: number): Promise<PrintJob | null> {
     const job = await this.printJobRepository.findOne({
       where: { printerId, status: "PRINTING" },
       order: { startedAt: "DESC" },
     });
 
-    if (!job) {
+    if (!job || (fileName !== undefined && fileName !== job.fileName)) {
       return null;
     }
 
@@ -304,7 +323,14 @@ export class PrintJobService implements IPrintJobService {
       };
     }
 
-    await this.printJobRepository.save(job);
+    const updated = await this.printJobRepository.update(
+      { id: job.id, status: "PRINTING" },
+      {
+        progress: job.progress,
+        statistics: job.statistics,
+      },
+    );
+    if (!updated.affected) return null;
 
     this.eventEmitter2.emit("printJob.progress", {
       jobId: job.id,
@@ -315,9 +341,13 @@ export class PrintJobService implements IPrintJobService {
     return job;
   }
 
-  async handlePrintCompleted(printerId: number, fileName?: string): Promise<PrintJob | null> {
+  async handlePrintCompleted(
+    printerId: number,
+    fileName?: string,
+    observedAt: number | null = Date.now(),
+  ): Promise<PrintJob | null> {
     const job = await this.printJobRepository.findOne({
-      where: { printerId, status: "PRINTING" },
+      where: { printerId, status: In(["PRINTING", "PAUSED"]) },
       order: { startedAt: "DESC" },
     });
 
@@ -328,20 +358,39 @@ export class PrintJobService implements IPrintJobService {
 
     if (fileName && job.fileName !== fileName) {
       this.logger.warn(`Filename mismatch on completion: expected "${job.fileName}", got "${fileName}"`);
+      return null;
     }
-
-    const endedAt = new Date();
+    if (
+      observedAt !== null &&
+      (!Number.isFinite(observedAt) || (job.startedAt && observedAt < job.startedAt.getTime()))
+    ) {
+      return null;
+    }
+    const endedAt = new Date(observedAt ?? Date.now());
     const actualTimeSeconds = calculateJobDuration(job.startedAt, endedAt);
 
     job.status = "COMPLETED";
     updateStatisticsForCompletion(job, endedAt);
 
-    await this.printJobRepository.save(job);
+    const updated = await this.printJobRepository.update(
+      { id: job.id, status: In(["PRINTING", "PAUSED"]) },
+      {
+        status: job.status,
+        endedAt,
+        progress: job.progress,
+        statistics: job.statistics,
+      },
+    );
+    if (!updated.affected) return null;
+
+    await this.bedClearService.requireForJob(job);
 
     this.eventEmitter2.emit("printJob.completed", {
       jobId: job.id,
       printerId,
+      printerName: job.printerName,
       fileName: job.fileName,
+      observedAt: fileName ? observedAt : null,
       actualTimeSeconds,
       estimatedTimeSeconds: job.metadata?.gcodePrintTimeSeconds,
     } as PrintJobCompletedEvent);
@@ -356,7 +405,7 @@ export class PrintJobService implements IPrintJobService {
 
   async handlePrintFailed(printerId: number, reason: string, fileName?: string): Promise<PrintJob | null> {
     const job = await this.printJobRepository.findOne({
-      where: { printerId, status: "PRINTING" },
+      where: { printerId, status: In(["PRINTING", "PAUSED"]) },
       order: { startedAt: "DESC" },
     });
 
@@ -371,6 +420,8 @@ export class PrintJobService implements IPrintJobService {
     updateStatisticsForFailure(job, reason, endedAt);
 
     await this.printJobRepository.save(job);
+
+    await this.bedClearService.requireForJob(job);
 
     this.eventEmitter2.emit("printJob.failed", {
       jobId: job.id,
@@ -387,7 +438,7 @@ export class PrintJobService implements IPrintJobService {
 
   async handlePrintCancelled(printerId: number, reason?: string): Promise<PrintJob | null> {
     const job = await this.printJobRepository.findOne({
-      where: { printerId, status: "PRINTING" },
+      where: { printerId, status: In(["PRINTING", "PAUSED"]) },
       order: { startedAt: "DESC" },
     });
 
@@ -402,6 +453,8 @@ export class PrintJobService implements IPrintJobService {
     updateStatisticsForCancellation(job, reason, endedAt);
 
     await this.printJobRepository.save(job);
+
+    await this.bedClearService.requireForJob(job);
 
     this.eventEmitter2.emit("printJob.cancelled", {
       jobId: job.id,
@@ -492,16 +545,16 @@ export class PrintJobService implements IPrintJobService {
     return await this.handlePrintStarted(printerId, fileName, undefined, printerName);
   }
 
-  async markProgress(printerId: number, fileName: string, progress: number): Promise<PrintJob | null> {
-    return await this.handlePrintProgress(printerId, progress);
-  }
-
   /**
    * Mark print as finished by fileName
    * Used by printer middleware when print completes successfully
    */
-  async markFinished(printerId: number, fileName: string): Promise<PrintJob | null> {
-    return await this.handlePrintCompleted(printerId, fileName);
+  async markFinished(
+    printerId: number,
+    fileName: string,
+    observedAt: number | null = Date.now(),
+  ): Promise<PrintJob | null> {
+    return await this.handlePrintCompleted(printerId, fileName, observedAt);
   }
 
   /**
@@ -566,7 +619,7 @@ export class PrintJobService implements IPrintJobService {
       } as PrintJobMetadata;
     }
 
-    await this.printJobRepository.save(job);
+    await this.printJobRepository.update(job.id, { metadata: job.metadata });
     this.logger.debug(`Updated metadata for job ${job.id}`);
   }
 
@@ -649,7 +702,18 @@ export class PrintJobService implements IPrintJobService {
     fileName: string,
     metadata: PrintJobMetadata,
     printerName?: string,
+    dispatchAttemptId?: string,
   ): Promise<PrintJob> {
+    if (dispatchAttemptId) {
+      const existing = await this.printJobRepository
+        .createQueryBuilder("job")
+        .where("job.printerId = :printerId", { printerId })
+        .andWhere("job.fileName = :fileName", { fileName })
+        .andWhere("json_extract(job.metadata, '$._dispatchAttemptId') = :dispatchAttemptId", { dispatchAttemptId })
+        .getOne();
+      if (existing) return existing;
+      metadata = { ...metadata, _dispatchAttemptId: dispatchAttemptId };
+    }
     // Determine if metadata contains meaningful analysis data
     // (more than just basic file info)
     const hasAnalysisData =
@@ -706,6 +770,8 @@ export class PrintJobService implements IPrintJobService {
 
     await this.printJobRepository.save(job);
 
+    await this.bedClearService.requireForJob(job);
+
     this.logger.log(`Job ${jobId} manually marked as COMPLETED`);
 
     return job;
@@ -719,6 +785,8 @@ export class PrintJobService implements IPrintJobService {
 
     await this.printJobRepository.save(job);
 
+    await this.bedClearService.requireForJob(job);
+
     this.logger.log(`Job ${jobId} manually marked as FAILED: ${reason}`);
 
     return job;
@@ -731,6 +799,8 @@ export class PrintJobService implements IPrintJobService {
     updateStatisticsForCancellation(job, reason);
 
     await this.printJobRepository.save(job);
+
+    await this.bedClearService.requireForJob(job);
 
     this.logger.log(`Job ${jobId} manually marked as CANCELLED`);
 

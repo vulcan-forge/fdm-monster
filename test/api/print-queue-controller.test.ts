@@ -18,6 +18,7 @@ describe("PrintQueueController", () => {
   beforeAll(async () => {
     // Mock printer API factory to prevent actual file uploads
     const mockPrinterApi = {
+      startPrint: vi.fn().mockResolvedValue(undefined),
       uploadFile: vi.fn().mockResolvedValue(undefined),
     };
     const mockPrinterApiFactory = {
@@ -28,7 +29,7 @@ describe("PrintQueueController", () => {
     const mockFileStorageService = {
       saveFile: vi.fn().mockResolvedValue("mock-file-storage-id"),
       ensureStorageDirectories: vi.fn().mockResolvedValue(undefined),
-      getFilePath: vi.fn().mockReturnValue("/mock/path/file.gcode"),
+      getFilePath: vi.fn().mockReturnValue("test/api/test-data/sample.gcode"),
       getFileSize: vi.fn().mockReturnValue(1024),
       readFile: vi.fn().mockReturnValue(Buffer.from("; mock gcode\nG28\n")),
       readFileStream: vi.fn().mockReturnValue(Readable.from([Buffer.from("; test gcode\nG28\n")])),
@@ -546,7 +547,7 @@ describe("PrintQueueController", () => {
 
   describe("POST /print-queue/:printerId/process - Process Queue", () => {
     it("should start next job in queue", async () => {
-      const printer = await createTestPrinter(testRequest);
+      const printer = await createTestPrinter(testRequest, true);
       const job = await printJobService.createPendingJob(printer.id, "test-process.gcode", {
         fileName: "test-process.gcode",
         fileFormat: "gcode",
@@ -569,12 +570,14 @@ describe("PrintQueueController", () => {
         maxLayerZ: null,
         totalLayers: null,
       });
+      job.fileStorageId = "mock-file-storage-id";
+      await printJobService.printJobRepository.save(job);
       await printQueueService.addToQueue(printer.id, job.id);
 
       const res = await testRequest.post(`${baseRoute}/${printer.id}/process`).set("Accept", "application/json");
 
       expect(res.status).toBe(200);
-      expect(res.body.message).toContain("Processing next job");
+      expect(res.body.message).toContain("Printer accepted");
       expect(res.body.printerId).toBe(printer.id);
       expect(res.body.nextJob).toBeDefined();
     });
@@ -599,7 +602,7 @@ describe("PrintQueueController", () => {
 
   describe("POST /print-queue/:printerId/submit/:jobId - Submit to Printer", () => {
     it("should submit job directly to printer", async () => {
-      const printer = await createTestPrinter(testRequest);
+      const printer = await createTestPrinter(testRequest, true);
       const job = await printJobService.createPendingJob(printer.id, "test-submit.gcode", {
         fileName: "test-submit.gcode",
         fileFormat: "gcode",
@@ -637,13 +640,13 @@ describe("PrintQueueController", () => {
         .set("Accept", "application/json");
 
       expect(res.status).toBe(200);
-      expect(res.body.message).toContain("Job submitted to printer");
+      expect(res.body.message).toContain("Printer accepted");
       expect(res.body.printerId).toBe(printer.id);
       expect(res.body.jobId).toBe(job.id);
     });
 
     it("should submit queued job and remove from queue", async () => {
-      const printer = await createTestPrinter(testRequest);
+      const printer = await createTestPrinter(testRequest, true);
       const job = await printJobService.createPendingJob(printer.id, "test-submit-queued.gcode", {
         fileName: "test-submit-queued.gcode",
         fileFormat: "gcode",

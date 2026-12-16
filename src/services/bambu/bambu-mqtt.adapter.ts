@@ -11,14 +11,44 @@ import { SOCKET_STATE, SocketState } from "@/shared/dtos/socket-state.type";
 import { API_STATE, ApiState } from "@/shared/dtos/api-state.type";
 import { BambuType } from "@/services/printer-api.interface";
 import { WsMessage } from "@/services/octoprint/octoprint-websocket.adapter";
+import { bambuBusy, bambuFailedJobCleared, bambuPaused, bambuPrinterAlerts } from "./bambu-status.utils";
+import { ConflictException } from "@/exceptions/runtime.exceptions";
+import type { ExternalSpoolMapping } from "./bambu-external-spool";
+import { bambuAmsStatus, completeBambuAmsReport, mergeBambuAms } from "./bambu-ams";
+import type { BambuAmsStatus, BambuPrintOptions } from "./bambu-print-options";
 
 export const bambuEvent = (event: string) => `bambu.${event}`;
+
+// H2D reports the extracted plate path as gcode_file; subtask_name identifies
+// the submitted archive. Ordinary filenames remain authoritative on P1 printers.
+function reportedJobFilename(state: PrintData): string | undefined {
+  const extractedPlate = /^\/?(?:data\/)?Metadata\/plate_\d+\.gcode$/i.test(state.gcode_file || "");
+  return extractedPlate ? state.subtask_name || state.gcode_file : state.gcode_file || state.subtask_name;
+}
+
+function continuesBambuJob(previous: PrintData, next: PrintData): boolean {
+  const previousFile = reportedJobFilename(previous);
+  const nextFile = reportedJobFilename(next);
+  if (previousFile && nextFile && previousFile !== nextFile) return false;
+  if (
+    previous.subtask_id &&
+    next.subtask_id &&
+    previous.subtask_id !== "0" &&
+    next.subtask_id !== "0" &&
+    previous.subtask_id !== next.subtask_id
+  )
+    return false;
+  return (
+    bambuBusy(previous) || bambuPaused(previous) || (!previous.gcode_state && previous.mc_print_stage === "printing")
+  );
+}
 
 export interface BambuEventDto {
   event: string;
   payload: any;
   printerId?: number;
   printerType: typeof BambuType;
+  jobStateReported?: boolean;
 }
 
 export class BambuMqttAdapter implements IWebsocketAdapter {
@@ -42,6 +72,22 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   private eventsAllowed = true;
   private sequenceIdCounter = 10;
   private isFirstMessage = true;
+  private clearingErrors = false;
+  private connectionTimeout?: ReturnType<typeof setTimeout>;
+  private statusWaiters = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
+  private amsWaiters = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
+  private lastAmsReportTimestamp: number | null = null;
+  private pendingPrintStart: {
+    sequenceId: string;
+    filename: string;
+    acknowledged: boolean;
+    activeSeen: boolean;
+    initialPrintError?: number;
+    timer: ReturnType<typeof setTimeout>;
+    settleTimer?: ReturnType<typeof setTimeout>;
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null = null;
 
   constructor(settingsStore: SettingsStore, loggerFactory: ILoggerFactory, eventEmitter2: EventEmitter2) {
     this.settingsStore = settingsStore;
@@ -60,8 +106,13 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   }
 
   needsReopen(): boolean {
-    const isApiOnline = this.apiState === API_STATE.responding;
-    return isApiOnline && (this.socketState === SOCKET_STATE.closed || this.socketState === SOCKET_STATE.error);
+    // mqtt.js retries an existing client itself. Only create a replacement when
+    // there is no client; an intentional reset must not depend on API health.
+    return (
+      !this.mqttClient &&
+      !this.isConnecting &&
+      (this.socketState === SOCKET_STATE.closed || this.socketState === SOCKET_STATE.error)
+    );
   }
 
   needsSetup(): boolean {
@@ -125,6 +176,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       this.logger.warn("Connection already in progress");
       return;
     }
+    if (this.mqttClient) return; // Existing disconnected client owns its retry loop.
 
     this.host = host;
     this.accessCode = accessCode;
@@ -137,7 +189,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
 
     this.logger.log(`Connecting to Bambu MQTT at ${mqttUrl}`);
 
-    const connectionTimeout = setTimeout(() => {
+    this.connectionTimeout = setTimeout(() => {
       this.isConnecting = false;
       this.updateSocketState(SOCKET_STATE.error);
       this.logger.error("MQTT connection timeout - will keep trying to reconnect");
@@ -154,15 +206,22 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       });
 
       this.mqttClient.on("connect", () => {
-        clearTimeout(connectionTimeout);
+        clearTimeout(this.connectionTimeout);
         this.isConnecting = false;
+        // A new MQTT session starts with a new snapshot. Do not combine the
+        // previous session's filename or terminal state with initial deltas.
+        this.lastState = null;
+        this.clearAmsStatus();
+        this.lastMessageReceivedTimestamp = null;
         this.updateSocketState(SOCKET_STATE.authenticated);
         this.updateApiState(API_STATE.responding);
         this.logger.log("MQTT connected successfully");
         this.logger.debug(`Connected to MQTT broker at mqtts://${host}:8883`);
 
         const reportTopic = `device/${serial}/report`;
-        this.mqttClient!.subscribe(reportTopic, { qos: 0 }, (err) => {
+        const client = this.mqttClient!;
+        client.subscribe(reportTopic, { qos: 0 }, (err) => {
+          if (this.mqttClient !== client) return;
           if (err) {
             this.logger.error(`Failed to subscribe to ${reportTopic}:`, err);
             this.updateSocketState(SOCKET_STATE.error);
@@ -228,7 +287,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
         }
       });
     } catch (error) {
-      clearTimeout(connectionTimeout);
+      clearTimeout(this.connectionTimeout);
       this.isConnecting = false;
       this.updateSocketState(SOCKET_STATE.error);
       this.logger.error("Failed to create MQTT client:", error);
@@ -237,29 +296,82 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   }
 
   async disconnect(): Promise<void> {
-    if (!this.mqttClient) {
-      this.updateSocketState(SOCKET_STATE.closed);
-      return;
-    }
-
     this.logger.log("Disconnecting MQTT");
+    const client = this.mqttClient;
+    // Dispose synchronously before reset/registerCredentials can run. A late
+    // graceful-close callback used to erase a replacement client's state.
+    this.cleanup();
+    if (client) {
+      client.on("error", () => {}); // Ignore late transport errors from this disposed client.
+      client.end(true);
+    }
     this.updateSocketState(SOCKET_STATE.closed);
-
-    return new Promise<void>((resolve) => {
-      if (this.mqttClient?.connected) {
-        this.mqttClient.end(false, {}, () => {
-          this.cleanup();
-          resolve();
-        });
-      } else {
-        this.cleanup();
-        resolve();
-      }
-    });
+    this.updateApiState(API_STATE.noResponse);
   }
 
   getLastState(): PrintData | null {
     return this.lastState;
+  }
+
+  private hasFreshAmsStatus(): boolean {
+    return !!(
+      this.mqttClient?.connected &&
+      this.lastAmsReportTimestamp !== null &&
+      Date.now() - this.lastAmsReportTimestamp <= 15000 &&
+      completeBambuAmsReport(this.lastState?.ams)
+    );
+  }
+
+  /** Only requests status; it is safe to query while a printer is running. */
+  async getAmsStatus(): Promise<BambuAmsStatus> {
+    if (!this.mqttClient?.connected)
+      throw new ConflictException("Printer is disconnected. Reconnect it before selecting AMS filament.");
+    if (!this.hasFreshAmsStatus()) {
+      await new Promise<void>((resolve, reject) => {
+        const finish = (error?: Error) => {
+          clearTimeout(timer);
+          this.amsWaiters.delete(waiter);
+          error ? reject(error) : resolve();
+        };
+        const waiter = { resolve: () => finish(), reject: (error: Error) => finish(error) };
+        const timer = setTimeout(
+          () =>
+            finish(
+              new ConflictException(
+                "Printer did not return a complete fresh AMS status. Check its AMS connection and refresh the filament selection.",
+              ),
+            ),
+          8000,
+        );
+        const alreadyRequested = this.amsWaiters.size > 0;
+        this.amsWaiters.add(waiter);
+        if (!alreadyRequested)
+          this.sendPushallCommand().catch(() => {
+            for (const pending of this.amsWaiters)
+              pending.reject(new ConflictException("Could not request AMS status. Check the printer connection."));
+          });
+      });
+    }
+    return bambuAmsStatus(this.lastState?.ams, this.lastAmsReportTimestamp);
+  }
+
+  private usesAms(amsMapping?: number[], filamentSource?: BambuPrintOptions["filamentSource"]): boolean {
+    if (filamentSource && !this.serial?.startsWith("01P"))
+      throw new ConflictException("Filament source selection is currently supported only for Bambu P1S printers.");
+    if (filamentSource === "external" && amsMapping !== undefined)
+      throw new ConflictException("External-spool printing cannot include an AMS mapping.");
+    const selected = filamentSource === "ams" || (filamentSource !== "external" && amsMapping !== undefined);
+    if (
+      selected &&
+      (!Array.isArray(amsMapping) ||
+        amsMapping.length < 1 ||
+        amsMapping.length > 64 ||
+        !amsMapping.some((slot) => slot >= 0) ||
+        amsMapping.some((slot) => !Number.isInteger(slot) || slot < -1 || slot > 15))
+    ) {
+      throw new ConflictException("Print not started: choose a valid AMS slot for every filament used by the plate.");
+    }
+    return selected;
   }
 
   private async sendPushallCommand(): Promise<void> {
@@ -288,11 +400,11 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       throw new Error("Serial number not set");
     }
 
-    const reportTopic = `device/${this.serial}/report`;
+    const requestTopic = `device/${this.serial}/request`;
     const message = JSON.stringify(payload);
 
     return new Promise<void>((resolve, reject) => {
-      this.mqttClient!.publish(reportTopic, message, { qos: 0 }, (err) => {
+      this.mqttClient!.publish(requestTopic, message, { qos: 0 }, (err) => {
         if (err) {
           this.logger.error("Failed to send command:", err);
           reject(err);
@@ -309,8 +421,45 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
     subtask_name?: string,
     amsMapping?: number[],
     plateNumber: number = 1,
+    externalSpools?: ExternalSpoolMapping,
+    filamentSource?: BambuPrintOptions["filamentSource"],
   ): Promise<void> {
-    await this.sendCommand({
+    const useAms = this.usesAms(amsMapping, filamentSource);
+    const h2d = this.serial?.startsWith("094");
+    if (h2d && !amsMapping?.length && !externalSpools)
+      throw new ConflictException(
+        "Print not started: H2D external-spool assignments must be read from the sliced 3MF first.",
+      );
+    if (
+      !this.hasFreshPrintStatus() ||
+      this.lastState?.gcode_state === "FAILED" ||
+      (useAms && !this.hasFreshAmsStatus())
+    )
+      await this.preparePrintStart(amsMapping, filamentSource);
+    this.assertCanStartPrint(amsMapping, filamentSource);
+    const sequenceId = this.sequenceIdCounter++;
+    const confirmation = new Promise<void>((resolve, reject) => {
+      this.pendingPrintStart = {
+        sequenceId: String(sequenceId),
+        filename,
+        acknowledged: false,
+        activeSeen: false,
+        initialPrintError: this.lastState?.print_error,
+        resolve,
+        reject,
+        timer: setTimeout(
+          () =>
+            this.finishPrintStart(
+              new ConflictException(
+                "The file is uploaded, but print start was not confirmed by the printer. Check its screen before retrying; the job may have been accepted.",
+              ),
+            ),
+          20000,
+        ),
+      };
+    });
+    // Attach the handler before publishing: a fast rejection may arrive before publish completes.
+    const publish = this.sendCommand({
       print: {
         command: "project_file",
         param: `Metadata/plate_${plateNumber}.gcode`,
@@ -320,8 +469,13 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
         subtask_id: "0", // Always 0 for local prints
         subtask_name: subtask_name ?? filename,
 
-        file: "", // Filename to print, not needed when "url" is specified with filepath
-        url: `file:///${filename}`, // URL to print. Root path, protocol can vary. E.g., if sd card, "ftp:///myfile.3mf", "ftp:///cache/myotherfile.3mf"
+        file: this.serial?.startsWith("094") ? filename.replace(/^\/+/, "") : "",
+        // H2D resolves FTPS-root uploads using ftp:///, unlike the P1S SD mount.
+        url: this.serial?.startsWith("01P")
+          ? `file:///sdcard/${filename.replace(/^\/+/, "").replace(/^sdcard\//, "")}`
+          : this.serial?.startsWith("094")
+            ? `ftp:///${filename.replace(/^\/+/, "")}`
+            : `file:///${filename}`,
         md5: "",
 
         timelapse: true,
@@ -334,12 +488,189 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
         // AMS mapping: array where each index represents a filament color in your gcode
         // and the value is the AMS slot number (0-3) to use, or -1 to skip
         // Example: [0, 2, -1, 1] means: color 0 uses slot 0, color 1 uses slot 2, color 2 skipped, color 3 uses slot 1
-        ams_mapping: amsMapping ? amsMapping.join(",") : "", // Convert [0, 1, 2, 3] to "0,1,2,3"
-        use_ams: !!amsMapping && amsMapping.length > 0,
+        ams_mapping: amsMapping || [],
+        use_ams: useAms,
 
-        sequence_id: this.sequenceIdCounter++,
+        ...(h2d && externalSpools && !amsMapping?.length
+          ? {
+              ...externalSpools,
+              use_ams: false,
+              bed_leveling: 1,
+              flow_cali: 1,
+              vibration_cali: 1,
+              layer_inspect: 1,
+            }
+          : {}),
+
+        sequence_id: sequenceId,
       },
     });
+    publish.catch((error) => this.finishPrintStart(error));
+    await confirmation;
+  }
+
+  private hasFreshPrintStatus(): boolean {
+    return !!(
+      this.mqttClient?.connected &&
+      this.lastState?.gcode_state &&
+      this.lastMessageReceivedTimestamp &&
+      Date.now() - this.lastMessageReceivedTimestamp <= 15000
+    );
+  }
+
+  async preparePrintStart(amsMapping?: number[], filamentSource?: BambuPrintOptions["filamentSource"]): Promise<void> {
+    const useAms = this.usesAms(amsMapping, filamentSource);
+    if (useAms) await this.getAmsStatus();
+    if (!this.hasFreshPrintStatus() || this.lastState?.gcode_state === "FAILED") {
+      if (!this.mqttClient?.connected)
+        throw new ConflictException("Printer is disconnected. Reconnect it before starting a print.");
+      // Idle P1 printers may stay silent longer than a file transfer. Request a fresh
+      // report instead of treating an old timestamp as a failed connection.
+      await new Promise<void>((resolve, reject) => {
+        const finish = (error?: Error) => {
+          clearTimeout(timer);
+          this.statusWaiters.delete(waiter);
+          error ? reject(error) : resolve();
+        };
+        const waiter = { resolve: () => finish(), reject: (error: Error) => finish(error) };
+        const timer = setTimeout(
+          () =>
+            finish(
+              new ConflictException(
+                "Printer did not return fresh job status. Print was not started; check its connection before retrying.",
+              ),
+            ),
+          8000,
+        );
+        this.statusWaiters.add(waiter);
+        this.sendPushallCommand().catch(() =>
+          waiter.reject(
+            new ConflictException("Could not request printer status. Print was not started; check its connection."),
+          ),
+        );
+      });
+    }
+    this.assertCanStartPrint(amsMapping, filamentSource);
+  }
+
+  assertCanStartPrint(amsMapping?: number[], filamentSource?: BambuPrintOptions["filamentSource"]): void {
+    const useAms = this.usesAms(amsMapping, filamentSource);
+    if (this.pendingPrintStart)
+      throw new ConflictException("A print-start request is already awaiting confirmation. Do not submit it again.");
+    if (!this.hasFreshPrintStatus() || !this.lastState) {
+      throw new ConflictException(
+        "Cannot start a print without fresh live printer status. Wait for the printer to reconnect.",
+      );
+    }
+    if (
+      bambuPaused(this.lastState) ||
+      (this.lastState.gcode_state === "FAILED" && !bambuFailedJobCleared(this.lastState))
+    ) {
+      const alert = bambuPrinterAlerts(this.lastState, this.serial || undefined)[0];
+      throw new ConflictException(
+        `Print not started: ${alert?.message || "Clear the existing paused or failed job on the printer first."}`,
+      );
+    }
+    if (bambuBusy(this.lastState))
+      throw new ConflictException("Print not started: the printer is already printing or preparing another job.");
+    if (useAms) {
+      if (!this.hasFreshAmsStatus())
+        throw new ConflictException(
+          "Print not started: fresh complete AMS status is required. Refresh the filament selection.",
+        );
+      const ams = bambuAmsStatus(this.lastState.ams, this.lastAmsReportTimestamp);
+      if (!ams.connected)
+        throw new ConflictException(
+          "Print not started: the AMS is not connected. Reconnect it or choose External spool.",
+        );
+      for (const slot of amsMapping!) {
+        if (slot >= 0 && !ams.slots.some((tray) => tray.slot === slot && tray.occupied))
+          throw new ConflictException(
+            `Print not started: AMS slot ${slot + 1} is empty or unavailable. Choose a loaded AMS slot.`,
+          );
+      }
+    }
+    // Bambu Studio defines P1 hw_switch_state 0 as no filament at the extruder, 1 as present.
+    // Do not apply that legacy sensor interpretation to other printer families or AMS loading.
+    if (this.serial?.startsWith("01P") && !useAms && this.lastState.hw_switch_state === 0) {
+      throw new ConflictException(
+        "Print not started: external-spool filament is not detected at the extruder. Load filament fully on the printer before choosing Upload and print.",
+      );
+    }
+  }
+
+  private finishPrintStart(error?: Error): void {
+    const pending = this.pendingPrintStart;
+    if (!pending) return;
+    this.pendingPrintStart = null;
+    clearTimeout(pending.timer);
+    clearTimeout(pending.settleTimer);
+    error ? pending.reject(error) : pending.resolve();
+  }
+
+  private checkPrintStart(delta: PrintData): void {
+    const pending = this.pendingPrintStart;
+    const state = this.lastState;
+    if (!pending || !state) return;
+    if (delta.command === "project_file" && String(delta.sequence_id) === pending.sequenceId) {
+      const result = String(delta.result || "")
+        .trim()
+        .toLowerCase();
+      if (result === "fail" || result === "failed" || result === "error") {
+        this.finishPrintStart(
+          new ConflictException(
+            `Printer rejected print start: ${delta.reason || "No reason supplied by firmware"}. The file remains uploaded.`,
+          ),
+        );
+        return;
+      }
+      if (result === "success") pending.acknowledged = true;
+    }
+    // A rejected path may never become the current filename. Relay a new fault
+    // before matching filenames, but do not attribute an unchanged old fault to this request.
+    if (delta.print_error && delta.print_error !== pending.initialPrintError && state.gcode_state === "FAILED") {
+      const reason = bambuPrinterAlerts(state, this.serial || undefined).find(
+        (alert) => alert.source === "print_error",
+      )?.message;
+      if (reason) {
+        this.finishPrintStart(new ConflictException(`File uploaded, but print start is blocked: ${reason}`));
+        return;
+      }
+    }
+    const key = (value: string) => {
+      try {
+        value = decodeURIComponent(value);
+      } catch {}
+      return value
+        .replace(/^(?:file|ftp):\/\/\//, "")
+        .replace(/^\/+/, "")
+        .replace(/^sdcard\//, "");
+    };
+    const actual = key(reportedJobFilename(state) || "");
+    const expected = key(pending.filename);
+    const matches = actual === expected || (!actual.includes("/") && actual === expected.split("/").at(-1));
+    if (!matches) return;
+    // An acknowledgement may arrive before the new state. For a same-file retry,
+    // the accumulated FAILED value can still belong to the previous job.
+    const newFailureReport = !!delta.gcode_state || pending.activeSeen || !!delta.print_error;
+    if ((bambuPaused(state) || state.gcode_state === "FAILED") && newFailureReport) {
+      const reason =
+        bambuPrinterAlerts(state, this.serial || undefined)[0]?.message || "Printer paused or failed during startup.";
+      this.finishPrintStart(new ConflictException(`File uploaded, but print start is blocked: ${reason}`));
+      return;
+    }
+    if (delta.gcode_state && bambuBusy(state)) pending.activeSeen = true;
+    if (pending.acknowledged && pending.activeSeen && !pending.settleTimer) {
+      pending.settleTimer = setTimeout(() => {
+        if (
+          this.pendingPrintStart === pending &&
+          this.lastState &&
+          bambuBusy(this.lastState) &&
+          !bambuPaused(this.lastState)
+        )
+          this.finishPrintStart();
+      }, 1000);
+    }
   }
 
   async pausePrint(): Promise<void> {
@@ -349,6 +680,93 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
         sequence_id: this.sequenceIdCounter++,
       },
     });
+  }
+
+  private async readErrorStatus(): Promise<void> {
+    if (!this.mqttClient?.connected)
+      throw new ConflictException("Printer is disconnected. Error clearance cannot be verified.");
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        this.statusWaiters.delete(waiter);
+        error ? reject(error) : resolve();
+      };
+      const waiter = { resolve: () => finish(), reject: (error: Error) => finish(error) };
+      const timer = setTimeout(
+        () =>
+          finish(
+            new ConflictException(
+              "Printer did not return fresh status. Check its screen; error clearance is unconfirmed.",
+            ),
+          ),
+        8000,
+      );
+      this.statusWaiters.add(waiter);
+      this.sendPushallCommand().catch((error) => waiter.reject(error));
+    });
+  }
+
+  async clearErrors(): Promise<{ cleared: boolean; message: string }> {
+    if (this.clearingErrors) throw new ConflictException("An error-clear request is already in progress.");
+    this.clearingErrors = true;
+    try {
+      await this.readErrorStatus();
+      if (this.pendingPrintStart || (this.lastState && bambuBusy(this.lastState) && !bambuPaused(this.lastState)))
+        throw new ConflictException("Cannot clear errors while a print is starting or running.");
+      const error = this.lastState?.print_error;
+      if (!Number.isInteger(error))
+        throw new ConflictException("Printer did not report its current error code. Nothing was cleared.");
+      if (!error) {
+        const notices = bambuPrinterAlerts(this.lastState!, this.serial || undefined).filter((a) => a.source === "hms");
+        return {
+          cleared: notices.length === 0,
+          message: notices.length
+            ? "No dismissible print error is present. The printer still reports: " +
+              notices.map((a) => a.message).join(" ")
+            : "Printer reports no active print error. A previous failed job may remain in its history.",
+        };
+      }
+      // Both messages are required by Bambu Studio's error-dialog protocol.
+      await this.sendCommand({
+        print: {
+          command: "clean_print_error",
+          sequence_id: this.sequenceIdCounter++,
+          subtask_id: this.lastState?.subtask_id || "",
+          print_error: error,
+        },
+      });
+      await this.sendCommand({
+        system: {
+          command: "uiop",
+          sequence_id: this.sequenceIdCounter++,
+          name: "print_error",
+          action: "close",
+          source: 1,
+          type: "dialog",
+          err: (error! >>> 0).toString(16).toUpperCase().padStart(8, "0"),
+        },
+      });
+      await this.readErrorStatus();
+      if (this.lastState?.print_error !== 0)
+        return {
+          cleared: false,
+          message:
+            "Printer still reports an error: " +
+            (bambuPrinterAlerts(this.lastState!, this.serial || undefined)[0]?.message || "Check its screen."),
+        };
+      const remaining = bambuPrinterAlerts(this.lastState!, this.serial || undefined).filter((a) => a.source === "hms");
+      return {
+        cleared: true,
+        message:
+          "Printer confirmed the print error is cleared." +
+          (remaining.length
+            ? ` ${remaining.length} hardware or maintenance notice(s) remain; check the alert details.`
+            : "") +
+          (bambuPaused(this.lastState!) ? " The job remains paused; resume it separately when ready." : ""),
+      };
+    } finally {
+      this.clearingErrors = false;
+    }
   }
 
   async resumePrint(): Promise<void> {
@@ -381,9 +799,16 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
 
   resetSocketState(): void {
     this.lastState = null;
+    this.clearAmsStatus();
+    this.lastMessageReceivedTimestamp = null;
+    this.isFirstMessage = true;
+    this.updateSocketState(SOCKET_STATE.unopened);
+    this.updateApiState(API_STATE.unset);
   }
 
   private updateSocketState(state: SocketState): void {
+    if (state === SOCKET_STATE.closed || state === SOCKET_STATE.error || state === SOCKET_STATE.aborted)
+      this.clearAmsStatus();
     this.socketState = state;
     this.emitEventSync(WsMessage.WS_STATE_UPDATED, state);
   }
@@ -393,7 +818,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
     this.emitEventSync(WsMessage.API_STATE_UPDATED, state);
   }
 
-  private async emitEvent(event: string, payload?: any): Promise<void> {
+  private async emitEvent(event: string, payload?: any, jobStateReported?: boolean): Promise<void> {
     if (!this.eventsAllowed) {
       return;
     }
@@ -403,6 +828,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       payload,
       printerId: this.printerId,
       printerType: BambuType,
+      jobStateReported,
     } as BambuEventDto);
   }
 
@@ -420,33 +846,39 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   }
 
   private transformStateToCurrentMessage(state: PrintData): any {
-    const isPrinting = state.gcode_state === "PRINTING" || state.mc_print_stage === "printing";
-    const isPaused = state.mc_print_stage === "paused";
-    const isFailed = state.gcode_state === "FAILED";
+    const isPrinting =
+      state.gcode_state === "RUNNING" || state.gcode_state === "PRINTING" || state.mc_print_stage === "printing";
+    const isPaused = bambuPaused(state);
+    const isPreparing = ["PREPARE", "PREPARING", "SLICING"].includes(state.gcode_state || "");
+    // A retained terminal result is not a current printer fault once both fault
+    // fields explicitly report clear. Keep raw FAILED intact for job/bed tracking.
+    const isFailed = state.gcode_state === "FAILED" && !bambuFailedJobCleared(state);
+    const alerts = bambuPrinterAlerts(state, this.serial || undefined);
 
     // Check if connection is alive
     const isConnected = this.mqttClient?.connected || false;
-    // print_error is a side-channel hint that often carries non-zero stale codes when idle;
-    // gcode_state is the authoritative print-state machine. Use FAILED for the error flag,
-    // and surface print_error via debug logs so anomalies are still discoverable.
+    const remainingMinutes = state.mc_remaining_time;
+    const canEstimate =
+      isConnected && isPrinting && !isPaused && !isPreparing && (!state.gcode_state || bambuBusy(state));
+    // Keep paused printers connected; relay their actionable errors separately from API failures.
     const hasError = !isConnected || isFailed;
     if (state.print_error && state.print_error !== 0) {
-      this.logger.debug(
-        `Bambu print_error=${state.print_error} gcode_state=${state.gcode_state ?? "?"} (informational only)`,
-      );
+      this.logger.debug(`Bambu print_error=${state.print_error} gcode_state=${state.gcode_state ?? "?"}`);
     }
 
     const isPausedText = isPaused ? "Paused" : "Printing";
 
-    const onlineText = isPrinting ? isPausedText : "Operational";
+    const onlineText = isPaused ? "Paused" : isPreparing ? "Preparing" : isPrinting ? isPausedText : "Operational";
     return {
       state: {
         text: isConnected ? (isFailed ? "Error" : onlineText) : "Offline",
+        error: alerts.map((alert) => alert.message).join(" "),
         flags: {
           operational: isConnected && !isFailed,
-          printing: isConnected && isPrinting && !isPaused,
+          printing: isConnected && isPrinting && !isPaused && !isPreparing,
           paused: isConnected && isPaused,
-          ready: isConnected && !isPrinting && !isFailed,
+          ready: isConnected && !isPrinting && !isFailed && !isPaused && !isPreparing,
+          starting: isConnected && isPreparing,
           error: hasError,
           cancelling: false,
           pausing: false,
@@ -474,18 +906,25 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       progress: {
         completion: state.mc_percent || 0,
         printTime: null,
-        printTimeLeft: state.mc_remaining_time ? state.mc_remaining_time * 60 : null,
+        printTimeLeft:
+          canEstimate &&
+          typeof remainingMinutes === "number" &&
+          Number.isFinite(remainingMinutes) &&
+          (remainingMinutes > 0 || (remainingMinutes === 0 && (state.mc_percent ?? 0) > 0))
+            ? remainingMinutes * 60
+            : null,
       },
       job: {
         file: {
-          name: state.gcode_file || state.subtask_name || null,
+          name: reportedJobFilename(state) || null,
         },
       },
       currentZ: state.layer_num || null,
       offsets: {},
       resends: { count: 0, transmitted: 0, ratio: 0 },
       logs: [],
-      messages: [],
+      messages: alerts.map((alert) => alert.message),
+      alerts,
     };
   }
 
@@ -494,7 +933,34 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       const payload = JSON.parse(message.toString());
 
       if (topic.endsWith("/report") && payload.print) {
-        this.lastState = payload.print as PrintData;
+        // This reply echoes the requested filename, even if the printer rejects
+        // the command. It is not telemetry from the currently running job.
+        if (payload.print.command === "project_file" && !payload.print.gcode_state) {
+          this.checkPrintStart(payload.print);
+          return;
+        }
+        // P1-series reports contain only fields changed since the previous report.
+        const ams = payload.print.ams ? mergeBambuAms(this.lastState?.ams, payload.print.ams) : this.lastState?.ams;
+        const previous = this.lastState;
+        this.lastState = { ...previous, ...payload.print, ...(ams ? { ams } : {}) } as PrintData;
+        // A new job's first partial report can arrive before its remaining time.
+        if (
+          previous?.mc_remaining_time != null &&
+          payload.print.mc_remaining_time === undefined &&
+          !continuesBambuJob(previous, this.lastState)
+        )
+          delete this.lastState.mc_remaining_time;
+        this.lastMessageReceivedTimestamp = Date.now();
+        if (
+          payload.print.ams?.ams_exist_bits !== undefined &&
+          payload.print.ams?.tray_exist_bits !== undefined &&
+          completeBambuAmsReport(ams)
+        ) {
+          this.lastAmsReportTimestamp = Date.now();
+          for (const waiter of this.amsWaiters) waiter.resolve();
+        }
+        this.checkPrintStart(payload.print);
+        if (payload.print.gcode_state) for (const waiter of this.statusWaiters) waiter.resolve();
 
         if (this.isFirstMessage) {
           this.logger.debug("Initial message received");
@@ -507,9 +973,9 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
         const currentMessage = this.transformStateToCurrentMessage(this.lastState);
         const combinedPayload = {
           ...currentMessage,
-          print: payload.print, // Include raw print data for job tracking
+          print: this.lastState, // Job tracking needs the same accumulated state as the UI.
         };
-        this.emitEvent("current", combinedPayload).catch((err) => {
+        this.emitEvent("current", combinedPayload, typeof payload.print.gcode_state === "string").catch((err) => {
           this.logger.error("Failed to emit current event:", err);
         });
       }
@@ -519,11 +985,27 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   }
 
   private cleanup(): void {
+    clearTimeout(this.connectionTimeout);
+    for (const waiter of this.statusWaiters)
+      waiter.reject(new ConflictException("Printer disconnected while checking job status. Print was not started."));
+    this.finishPrintStart(
+      new ConflictException("Printer disconnected before confirming print start. Check the printer before retrying."),
+    );
     if (this.mqttClient) {
       this.mqttClient.removeAllListeners();
       this.mqttClient = null;
     }
     this.isConnecting = false;
+    this.clearAmsStatus();
     this.lastState = null;
+  }
+
+  private clearAmsStatus(): void {
+    if (this.lastState) delete this.lastState.ams;
+    this.lastAmsReportTimestamp = null;
+    for (const waiter of this.amsWaiters)
+      waiter.reject(
+        new ConflictException("Printer disconnected while reading AMS status. Refresh after it reconnects."),
+      );
   }
 }

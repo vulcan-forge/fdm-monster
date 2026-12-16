@@ -4,8 +4,10 @@ import type { ServerConfigDto } from "@/services/moonraker/dto/server/server-con
 import type { SettingsDto } from "@/services/octoprint/dto/settings/settings.dto";
 import { ConnectionState } from "@/services/octoprint/dto/connection/connection-state.type";
 import { Flags } from "@/services/moonraker/dto/octoprint-compat/api-printer.dto";
+import type { ToolTempsDto } from "@/services/octoprint/dto/printer/temps.dto";
 import { z } from "zod";
 import { Readable } from "node:stream";
+import { bambuPrintOptionsSchema, type BambuPrintOptions } from "./bambu/bambu-print-options";
 
 export const uploadFileInputSchema = z.object({
   stream: z.custom<Readable>((val) => {
@@ -15,6 +17,7 @@ export const uploadFileInputSchema = z.object({
   contentLength: z.number().int().positive(),
   startPrint: z.boolean(),
   uploadToken: z.string().optional(),
+  printOptions: bambuPrintOptionsSchema.optional(),
 });
 
 export type UploadFileInput = z.infer<typeof uploadFileInputSchema>;
@@ -34,8 +37,10 @@ export enum PrinterTypesEnum {
 export type PrinterType = typeof OctoprintType | typeof MoonrakerType | typeof PrusaLinkType | typeof BambuType;
 
 export interface FdmCurrentMessageDto {
+  temps: { time: number; tool0?: ToolTempsDto; bed?: ToolTempsDto }[];
   progress: {
     printTime: number | null;
+    printTimeLeft: number | null;
     completion: number | null;
   };
   state: {
@@ -106,8 +111,9 @@ export interface IPrinterApi {
   restartHost(): Promise<void>;
 
   restartPrinterFirmware(): Promise<void>;
+  clearErrors?(): Promise<{ cleared: boolean; message: string }>;
 
-  startPrint(path: string): Promise<void>;
+  startPrint(path: string, printOptions?: BambuPrintOptions): Promise<void>;
 
   pausePrint(): Promise<void>;
 

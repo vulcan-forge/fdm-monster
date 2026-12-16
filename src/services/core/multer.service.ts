@@ -20,8 +20,17 @@ export class MulterService {
     this.logger = loggerFactory(MulterService.name);
   }
 
-  public startTrackingSession(multerFile: Express.Multer.File, printerId: number) {
-    return this.fileUploadTrackerCache.addUploadTracker(multerFile, printerId);
+  public startTrackingSession(
+    multerFile: Express.Multer.File,
+    printerId: number,
+    clientUploadId?: string,
+    controllerManaged = false,
+  ) {
+    return this.fileUploadTrackerCache.addUploadTracker(multerFile, printerId, clientUploadId, controllerManaged);
+  }
+
+  finishTrackingSession(token: string, success: boolean, reason?: string) {
+    this.fileUploadTrackerCache.markUploadDone(token, success, reason);
   }
 
   public clearUploadsFolder() {
@@ -101,6 +110,7 @@ export class MulterService {
       // Browsers and slicers send the multipart filename as raw UTF-8 without an explicit charset;
       // multer's default (latin1) turns "Araña.gcode" into "AraÃ±a.gcode".
       defParamCharset: "utf8",
+
       storage: storeAsFile
         ? diskStorage({
             destination: join(getMediaPath(), AppConstants.defaultFileUploadsStorage),

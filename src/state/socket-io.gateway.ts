@@ -10,6 +10,7 @@ import type { IConfigService } from "@/services/core/config.service";
 import type { IUserService } from "@/services/interfaces/user-service.interface";
 import { authorize } from "@/middleware/socketio.middleware";
 import { Counter, Gauge } from "prom-client";
+import type { PrintJobCompletedEvent } from "@/services/orm/print-job.service";
 
 const socketIoGatewaySessions = new Gauge({
   name: "socketio_gateway_sessions",
@@ -44,6 +45,15 @@ export class SocketIoGateway {
     private readonly configService: IConfigService,
   ) {
     this.logger = loggerFactory(SocketIoGateway.name);
+    this.eventEmitter2.on(
+      "printJob.completed",
+      ({ jobId, printerId, printerName, fileName, observedAt }: PrintJobCompletedEvent) => {
+        if (observedAt === null) return;
+        const age = Date.now() - observedAt;
+        if (!Number.isFinite(age) || age < 0 || age > 30_000) return;
+        this.send("print-job-finished", { jobId, printerId, printerName, fileName, finishedAt: observedAt });
+      },
+    );
   }
 
   attachServer(httpServer: HttpServer) {

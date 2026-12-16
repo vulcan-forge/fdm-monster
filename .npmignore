@@ -49,3 +49,6 @@ test
 !yarn.lock
 !.yarn
 !tsconfig.json
+
+/.build/
+/farm/

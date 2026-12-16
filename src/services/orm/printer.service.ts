@@ -1,3 +1,4 @@
+import { ConflictException } from "@/exceptions/runtime.exceptions";
 import { LoggerService } from "@/handlers/logger";
 import { CreatePrinterDto, PrinterDto } from "@/services/interfaces/printer.dto";
 import { Printer } from "@/entities/printer.entity";
@@ -59,8 +60,51 @@ export class PrinterService extends BaseService(Printer, PrinterDto, CreatePrint
     });
   }
 
+  private writeQueue: Promise<unknown> = Promise.resolve();
+
+  private serializeWrite<T>(action: () => Promise<T>) {
+    const result = this.writeQueue.then(action);
+    this.writeQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async assertUniqueMoonrakerEndpoint(
+    candidate: Pick<Partial<Printer>, "printerType" | "enabled" | "printerURL">,
+    id?: number,
+    peers?: Pick<Partial<Printer>, "id" | "name" | "printerType" | "enabled" | "printerURL">[],
+  ) {
+    if (candidate.printerType !== 1 || candidate.enabled === false || !candidate.printerURL) return;
+    const endpoint = (value: string) => {
+      const url = new URL(normalizeUrl(value, { defaultProtocol: defaultHttpProtocol }));
+      const path = url.pathname.replace(/\/+$/, "");
+      const port =
+        !path && ["", "80", "443", "7125"].includes(url.port)
+          ? "moonraker"
+          : url.port || (url.protocol === "https:" ? "443" : "80");
+      return `${url.hostname.toLowerCase()}:${port}${path}`;
+    };
+    const key = endpoint(candidate.printerURL);
+    const duplicate = (peers ?? (await this.list())).find(
+      (p) =>
+        (id === undefined || p.id !== id) &&
+        p.enabled !== false &&
+        p.printerType === 1 &&
+        p.printerURL &&
+        endpoint(p.printerURL) === key,
+    );
+    if (duplicate)
+      throw new ConflictException(
+        `This Moonraker address is already assigned to ${duplicate.name}. Use the other printer's own IP address; two records cannot share one printer endpoint.`,
+      );
+  }
+
   async create(newPrinter: z.infer<typeof createPrinterSchema>, emitEvent = true): Promise<Printer> {
+    return this.serializeWrite(() => this.createStored(newPrinter, emitEvent));
+  }
+
+  private async createStored(newPrinter: z.infer<typeof createPrinterSchema>, emitEvent = true): Promise<Printer> {
     const mergedPrinter = await this.validateAndDefault(newPrinter);
+    await this.assertUniqueMoonrakerEndpoint(mergedPrinter);
     mergedPrinter.dateAdded = Date.now();
     const printer = await super.create(mergedPrinter);
     if (emitEvent) {
@@ -73,6 +117,10 @@ export class PrinterService extends BaseService(Printer, PrinterDto, CreatePrint
    * Explicit patching of printer document
    */
   async update(printerId: number, partial: Partial<Printer>): Promise<Printer> {
+    return this.serializeWrite(() => this.updateStored(printerId, partial));
+  }
+
+  private async updateStored(printerId: number, partial: Partial<Printer>) {
     const printer = await this.get(printerId);
     if (partial.printerURL) {
       partial.printerURL = normalizeUrl(partial.printerURL, { defaultProtocol: defaultHttpProtocol });
@@ -83,6 +131,7 @@ export class PrinterService extends BaseService(Printer, PrinterDto, CreatePrint
       createPrinterSchema,
     );
 
+    await this.assertUniqueMoonrakerEndpoint({ printerURL, enabled, printerType }, printerId);
     const updatedPrinter = await super.update(printerId, {
       printerURL,
       name,
@@ -99,9 +148,11 @@ export class PrinterService extends BaseService(Printer, PrinterDto, CreatePrint
   async batchImport(printers: Partial<Printer>[]): Promise<Printer[]> {
     if (!printers?.length) return [];
 
+    const existingPrinters = await this.list();
     const validatedPrinters = [];
     for (let printer of printers) {
       const validated = await this.validateAndDefault(printer as z.infer<typeof createPrinterSchema>);
+      await this.assertUniqueMoonrakerEndpoint(validated, undefined, [...existingPrinters, ...validatedPrinters]);
       validatedPrinters.push(validated);
     }
 

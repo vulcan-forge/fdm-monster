@@ -16,7 +16,6 @@
     "strictNullChecks": true,
     "strictPropertyInitialization": false,
     "lib": ["esnext"],
-    "baseUrl": "./src",
     "forceConsistentCasingInFileNames": true,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
@@ -25,7 +24,7 @@
     "skipLibCheck": true,
     "noImplicitAny": true,
     "paths": {
-      "@/*": ["./*"]
+      "@/*": ["./src/*"]
     }
   },
   "include": ["src/**/*", "test/**/*", "vite.config.ts"],

@@ -18,6 +18,17 @@ import { AxiosPromise, AxiosResponse } from "axios";
 import type { ServerConfigDto } from "./moonraker/dto/server/server-config.dto";
 import type { SettingsDto } from "./octoprint/dto/settings/settings.dto";
 import { statSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  inspectBambuPrintProject,
+  validateBambuPrintSelection,
+  type BambuPrintProject,
+} from "./bambu/bambu-print-project";
+import type { BambuAmsStatus, BambuPrintOptions } from "./bambu/bambu-print-options";
+import { ConflictException } from "@/exceptions/runtime.exceptions";
+import { scopedBambuPrintOptions } from "./bambu/bambu-ams-scope";
 
 const defaultLog = { adapter: "bambu-lab" };
 
@@ -38,6 +49,8 @@ export class BambuApi implements IPrinterApi {
   printerLogin: LoginDto;
   private readonly printerSocketStore: PrinterSocketStore;
   private printerId?: number;
+  private amsSelectionEnabled = false;
+  private uploadedProject?: { remotePath: string; project: BambuPrintProject };
 
   constructor(
     bambuClient: BambuClient,
@@ -55,8 +68,9 @@ export class BambuApi implements IPrinterApi {
   /**
    * Set the printer ID for accessing the MQTT adapter
    */
-  setPrinterId(printerId: number): void {
+  setPrinterId(printerId: number, amsSelectionEnabled = false): void {
     this.printerId = printerId;
+    this.amsSelectionEnabled = amsSelectionEnabled && !!this.printerLogin.username?.startsWith("01P");
   }
 
   /**
@@ -94,6 +108,8 @@ export class BambuApi implements IPrinterApi {
   }
 
   set login(login: LoginDto) {
+    this.uploadedProject = undefined;
+    this.amsSelectionEnabled = false;
     this.printerLogin = login;
   }
 
@@ -139,16 +155,68 @@ export class BambuApi implements IPrinterApi {
     throw new Error("Method not supported");
   }
 
-  async startPrint(path: string): Promise<void> {
+  async getAmsStatus(): Promise<BambuAmsStatus> {
+    if (!this.amsSelectionEnabled)
+      throw new ConflictException("AMS filament selection is configured only for B9, B10 and B11.");
+    return this.getMqttAdapter().getAmsStatus();
+  }
+
+  private assertFilamentSource(options?: BambuPrintOptions): void {
+    if (!this.amsSelectionEnabled) return;
+    const bits = this.getMqttAdapter().getLastState()?.ams?.ams_exist_bits;
+    if (!options && this.printerLogin.username?.startsWith("01P") && Number.parseInt(bits || "0", 16) > 0) {
+      throw new ConflictException("Choose AMS or External spool before printing on this printer.");
+    }
+  }
+
+  async startPrint(path: string, options?: BambuPrintOptions): Promise<void> {
     this.logger.log(`Starting print: ${path}`, this.logMeta());
     const mqttAdapter = this.getMqttAdapter();
-    await mqttAdapter.startPrint(path);
+    options = scopedBambuPrintOptions(options, this.amsSelectionEnabled);
+    const uploaded = this.uploadedProject;
+    this.uploadedProject = undefined;
+    const project = uploaded?.remotePath === path ? uploaded.project : await this.printProject(path);
+    this.assertFilamentSource(options);
+    if (this.amsSelectionEnabled)
+      validateBambuPrintSelection(
+        project,
+        options,
+        options?.filamentSource === "ams" ? await mqttAdapter.getAmsStatus() : undefined,
+      );
+    this.logger.log(`Selected sliced plate ${project.plateNumber} for ${path}`, this.logMeta());
+    if (options)
+      await mqttAdapter.startPrint(
+        path,
+        undefined,
+        options.amsMapping,
+        project.plateNumber,
+        project.externalSpools,
+        options.filamentSource,
+      );
+    else await mqttAdapter.startPrint(path, undefined, undefined, project.plateNumber, project.externalSpools);
+  }
+
+  private async printProject(remotePath: string, localPath?: string): Promise<BambuPrintProject> {
+    if (localPath) return inspectBambuPrintProject(localPath, this.printerLogin.username, this.amsSelectionEnabled);
+    await this.ensureFtpConnected();
+    const directory = await mkdtemp(join(tmpdir(), "fdmm-bambu-project-"));
+    try {
+      const file = join(directory, "project.3mf");
+      await this.client.ftp.downloadFile(remotePath, file);
+      return inspectBambuPrintProject(file, this.printerLogin.username, this.amsSelectionEnabled);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   }
 
   async pausePrint(): Promise<void> {
     this.logger.log("Pausing print", this.logMeta());
     const mqttAdapter = this.getMqttAdapter();
     await mqttAdapter.pausePrint();
+  }
+
+  async clearErrors() {
+    return this.getMqttAdapter().clearErrors();
   }
 
   async resumePrint(): Promise<void> {
@@ -262,17 +330,45 @@ export class BambuApi implements IPrinterApi {
 
   async uploadFile(input: UploadFileInput): Promise<void> {
     const validated = uploadFileInputSchema.parse(input);
+    const printOptions = scopedBambuPrintOptions(validated.printOptions, this.amsSelectionEnabled);
 
     this.logger.log(`Uploading file: ${validated.fileName} (${validated.contentLength} bytes)`, this.logMeta());
 
     try {
+      this.uploadedProject = undefined;
+      if (validated.startPrint) {
+        this.assertFilamentSource(printOptions);
+        await this.getMqttAdapter().preparePrintStart(printOptions?.amsMapping, printOptions?.filamentSource);
+      }
+      const localPath = (validated.stream as unknown as { path?: unknown }).path;
+      // Retain only the metadata of this transfer, never a filename-based global cache.
+      // Upload-only may store an unsliced project; it must still pass validation on start.
+      let project: BambuPrintProject | undefined;
+      if (typeof localPath === "string") {
+        try {
+          project = await this.printProject(validated.fileName, localPath);
+        } catch (error) {
+          if (validated.startPrint) throw error;
+        }
+      }
+      if (validated.startPrint && project && this.amsSelectionEnabled)
+        validateBambuPrintSelection(
+          project,
+          printOptions,
+          printOptions?.filamentSource === "ams" ? await this.getAmsStatus() : undefined,
+        );
       await this.ensureFtpConnected();
-      await this.client.ftp.uploadFile(validated.stream, validated.fileName, validated.uploadToken);
+      await this.client.ftp.uploadFile(
+        validated.stream,
+        validated.fileName,
+        validated.uploadToken,
+        validated.contentLength,
+      );
+      if (project) this.uploadedProject = { remotePath: validated.fileName, project };
 
       if (validated.startPrint) {
         this.logger.log(`Starting print after upload: ${validated.fileName}`, this.logMeta());
-        const mqttAdapter = this.getMqttAdapter();
-        await mqttAdapter.startPrint(validated.fileName);
+        await this.startPrint(validated.fileName, printOptions);
       }
     } catch (error) {
       this.logger.error(`Upload failed: ${(error as Error).message}`, this.logMeta());

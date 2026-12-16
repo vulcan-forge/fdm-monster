@@ -120,6 +120,9 @@ export class PrusaLinkHttpPollingAdapter implements IWebsocketAdapter {
         this.updateApiState(API_STATE.responding);
         await this.emitEvent("current", {
           ...printerState,
+          // /api/job is read after printer status and can contain the exact
+          // finished/stopped result even after printer flags become idle.
+          jobState: jobState.state,
           job: jobState.job,
           progress: {
             printTime: jobState.progress?.printTime,

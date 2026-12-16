@@ -1,4 +1,20 @@
+export type DispatchUploadPhase =
+  | "queued"
+  | "connecting"
+  | "transferring"
+  | "processing"
+  | "checking-bed"
+  | "checking"
+  | "starting"
+  | "awaiting-confirmation"
+  | "waiting"
+  | "complete"
+  | "failed";
+
 export interface TrackedUpload {
+  batchId?: string;
+  controllerManaged?: boolean;
+  phase?: DispatchUploadPhase;
   correlationToken: string;
   printerId: number;
   startedAt: number;

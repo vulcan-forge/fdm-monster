@@ -16,7 +16,7 @@ let request: TestAgent<Test>;
 beforeAll(async () => {
   ({ container, request } = await setupTestApp(true));
   printerApiFactory = container.resolve(DITokens.printerApiFactory);
-  await container.resolve(DITokens.settingsStore).loadSettings();
+  await container.resolve<import("@/state/settings.store").SettingsStore>(DITokens.settingsStore).loadSettings();
 });
 
 describe(PrinterApiFactory.name, () => {

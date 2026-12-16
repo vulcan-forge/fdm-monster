@@ -1,4 +1,4 @@
-import { BaseService } from "@/services/orm/base.service";
+import type { Repository } from "typeorm";
 import { ApiKey, Role } from "@/entities";
 import { TypeormService } from "@/services/typeorm/typeorm.service";
 import type { IApiKeyService } from "@/services/interfaces/api-key.service.interface";
@@ -21,11 +21,16 @@ function generateToken(): { token: string; prefix: string; hashedSecret: string 
   return { token, prefix, hashedSecret };
 }
 
-export class ApiKeyService extends BaseService(ApiKey, ApiKeyDto) implements IApiKeyService {
+export class ApiKeyService implements IApiKeyService {
   private readonly logger: LoggerService;
 
-  constructor(loggerFactory: ILoggerFactory, typeormService: TypeormService) {
-    super(typeormService);
+  private readonly repository: Repository<ApiKey>;
+
+  constructor(
+    loggerFactory: ILoggerFactory,
+    private readonly typeormService: TypeormService,
+  ) {
+    this.repository = typeormService.getDataSource().getRepository(ApiKey);
     this.logger = loggerFactory(ApiKeyService.name);
   }
 

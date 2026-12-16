@@ -17,7 +17,7 @@ beforeAll(async () => {
 
 describe(BatchCallService.name, () => {
   it("should call multiple printers to get re-printable jobs", async () => {
-    nock(validNewPrinterState.printerURL).get(/.*/).reply(200).post(/.*/).reply(200);
+    nock(validNewPrinterState.printerURL).get(/.*/).reply(200);
 
     const printer = await printerService.create(validNewPrinterState);
     const printer2 = await printerService.create(validNewPrinterState);
@@ -26,8 +26,14 @@ describe(BatchCallService.name, () => {
     expect(result).toHaveLength(2);
   });
 
-  it("should call multiple printers ", async () => {
-    nock(validNewPrinterState.printerURL).get(/.*/).reply(200).post(/.*/).reply(200);
+  it("starts both printers after dispatch validates the batch", async () => {
+    const api = nock(validNewPrinterState.printerURL);
+    api.get("/downloads/files/local/part.gcode").twice().reply(200, "; fixture");
+    api
+      .post("/api/files/local")
+      .twice()
+      .reply(200, { files: { local: { path: "part.gcode", name: "part.gcode" } } });
+    api.post("/api/files/local/part.gcode").twice().reply(200);
 
     const printer = await printerService.create(validNewPrinterState);
     const printer2 = await printerService.create(validNewPrinterState);
@@ -35,11 +41,12 @@ describe(BatchCallService.name, () => {
     const result = await batchCallService.batchReprintCalls([
       {
         printerId: printer.id,
-        path: "gcode",
+        path: "part.gcode",
       },
-      { printerId: printer2.id, path: "gcode" },
+      { printerId: printer2.id, path: "part.gcode" },
     ]);
-    expect(result).toHaveLength(2);
+    expect(result).toMatchObject({ started: true, status: "started" });
+    api.done();
   });
 
   it("should return last print file details if available", async () => {

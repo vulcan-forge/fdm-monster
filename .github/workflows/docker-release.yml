@@ -7,6 +7,7 @@ on:
 
 jobs:
   check-version:
+    if: github.repository == 'fdm-monster/fdm-monster'
     uses: ./.github/workflows/_check-version.yaml
     with:
       check_tag_exists: true

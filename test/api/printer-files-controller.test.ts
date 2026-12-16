@@ -2,7 +2,7 @@ import { setupTestApp } from "../test-server";
 import { createTestPrinter, createTestBambuPrinter } from "./test-data/create-printer";
 import { expectInvalidResponse, expectNotFoundResponse, expectOkResponse } from "../extensions";
 import { AppConstants } from "@/server.constants";
-import nock, { Body, ReplyHeaders } from "nock";
+import nock from "nock";
 import { Test } from "supertest";
 import { PrinterFilesController } from "@/controllers/printer-files.controller";
 import { AwilixContainer, asClass } from "awilix";
@@ -79,15 +79,11 @@ describe(PrinterFilesController.name, () => {
     const reply1 = JSON.stringify(reply0);
     nock(printer.printerURL)
       .get(`/downloads/files/local/${encodeURIComponent(filename)}`)
-      .reply(
-        200,
-        reply1 as Body,
-        {
-          "content-type": "application/json",
-          "content-length": reply1.length.toString(),
-          "content-disposition": "attachment; filename=test#.gcode",
-        } as ReplyHeaders,
-      );
+      .reply(200, reply1, {
+        "content-type": "application/json",
+        "content-length": reply1.length.toString(),
+        "content-disposition": "attachment; filename=test#.gcode",
+      });
     const response = await request.get(downloadFileRoute(printer.id, encodeURIComponent(filename))).send();
     expectOkResponse(response, reply0);
   });
@@ -116,10 +112,14 @@ describe(PrinterFilesController.name, () => {
   });
 
   it("should allow POST to print a printer file", async () => {
-    const printer = await createTestPrinter(request);
+    const printer = await createTestPrinter(request, true);
 
     const filename = "test.gcode";
     nock(printer.printerURL)
+      .get("/downloads/files/local/" + filename)
+      .reply(200, "; fixture")
+      .post("/api/files/local")
+      .reply(200, { files: { local: { path: filename, name: filename } } })
       .post("/api/files/local/" + filename)
       .reply(200);
 
@@ -130,7 +130,8 @@ describe(PrinterFilesController.name, () => {
   });
 
   it("should allow POST upload file", async () => {
-    const printer = await createTestPrinter(request);
+    const printer = await createTestPrinter(request, true);
+    nock(printer.printerURL).post("/api/files/local/sample.gcode").reply(200);
 
     const apiMock = nock(printer.printerURL);
     apiMock.post("/api/files/local").reply(200, {

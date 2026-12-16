@@ -76,6 +76,9 @@ export class ServerHost {
     // Serve the main bundle
     app.use(express.static(bundleDistPath));
 
+    // An explicitly installed dashboard takes priority over the bundled farm UI.
+    app.use(express.static(join(superRootPath(), "dist", "farm-client")));
+
     // Serve the backup client
     app.use(express.static(backupClientPath));
 

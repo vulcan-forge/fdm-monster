@@ -78,7 +78,7 @@ export class ExceptionFilter {
     }
     if (err instanceof ValidationException) {
       res.status(400).send({
-        error: "API could not accept this input",
+        error: typeof err.errors?.error === "string" ? err.errors.error : "API could not accept this input",
         type: err.name,
         errors: err.errors,
       });

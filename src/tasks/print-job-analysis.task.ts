@@ -51,9 +51,10 @@ export class PrintJobAnalysisTask implements TaskService {
           this.logger.error(`Failed to analyze job ${job.id}: ${job.fileName}`, error);
 
           // Mark as failed
-          job.analysisState = "FAILED";
-          job.statusReason = `Analysis failed: ${error instanceof Error ? error.message : "Unknown error"}`;
-          await this.printJobRepository.save(job);
+          await this.printJobRepository.update(job.id, {
+            analysisState: "FAILED",
+            statusReason: `Analysis failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+          });
         }
       }
 
@@ -67,8 +68,7 @@ export class PrintJobAnalysisTask implements TaskService {
     this.logger.log(`Analyzing print job ${job.id}: ${job.fileName}`);
 
     // Mark as analyzing
-    job.analysisState = "ANALYZING";
-    await this.printJobRepository.save(job);
+    await this.printJobRepository.update(job.id, { analysisState: "ANALYZING" });
 
     if (!job.fileStorageId) {
       throw new Error("Job has no fileStorageId - cannot analyze");

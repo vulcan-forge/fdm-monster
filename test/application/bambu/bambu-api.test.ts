@@ -12,7 +12,7 @@ let printerApiFactory: PrinterApiFactory;
 beforeAll(async () => {
   ({ container } = await setupTestApp(true));
   printerApiFactory = container.resolve(DITokens.printerApiFactory);
-  await container.resolve(DITokens.settingsStore).loadSettings();
+  await container.resolve<import("@/state/settings.store").SettingsStore>(DITokens.settingsStore).loadSettings();
 });
 
 describe(BambuApi.name, () => {

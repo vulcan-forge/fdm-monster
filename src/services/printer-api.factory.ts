@@ -9,6 +9,7 @@ import { DITokens } from "@/container.tokens";
 import type { LoginDto } from "@/services/interfaces/login.dto";
 import { PrinterCache } from "@/state/printer.cache";
 import { CradleService } from "./core/cradle.service";
+import { isConfiguredAmsPrinter } from "./bambu/bambu-ams-scope";
 
 export class PrinterApiFactory {
   constructor(private readonly cradleService: CradleService) {}
@@ -20,7 +21,7 @@ export class PrinterApiFactory {
 
     // For BambuApi, set the printer ID so it can access the MQTT adapter from PrinterSocketStore
     if (login.printerType === BambuType && "setPrinterId" in printerApi) {
-      (printerApi as any).setPrinterId(id);
+      (printerApi as any).setPrinterId(id, isConfiguredAmsPrinter(printerCache.getCachedPrinterOrThrow(id)));
     }
 
     return printerApi;

@@ -8,6 +8,7 @@ import type { ILoggerFactory } from "@/handlers/logger-factory";
 import { PrinterApiFactory } from "@/services/printer-api.factory";
 import { ReprintState, type IPrinterApi, type ReprintFileDto } from "@/services/printer-api.interface";
 import type { LoginDto } from "@/services/interfaces/login.dto";
+import { PowerDispatchService } from "@/services/power-dispatch.service";
 
 interface BatchSingletonModel {
   success?: boolean;
@@ -28,6 +29,7 @@ export class BatchCallService {
     private readonly printerCache: PrinterCache,
     private readonly printerSocketStore: PrinterSocketStore,
     private readonly printerService: IPrinterService,
+    private readonly powerDispatchService: PowerDispatchService,
   ) {
     this.logger = loggerFactory(BatchCallService.name);
   }
@@ -149,26 +151,7 @@ export class BatchCallService {
     return await Promise.all(promises);
   }
 
-  async batchReprintCalls(printerIdFileList: { printerId: number; path: string }[]): Promise<Awaited<BatchModel>> {
-    const promises = [];
-    for (const printerIdFile of printerIdFileList) {
-      const { printerId, path } = printerIdFile;
-      const login = await this.printerCache.getLoginDtoAsync(printerId);
-
-      const time = Date.now();
-      const client = this.getPrinter(login);
-      const promise = client
-        .startPrint(path)
-        .then(() => {
-          return { success: true, printerId, time: Date.now() - time };
-        })
-        .catch((e) => {
-          captureException(e);
-          return { failure: true, error: e.message, printerId, time: Date.now() - time };
-        });
-
-      promises.push(promise);
-    }
-    return await Promise.all(promises);
+  async batchReprintCalls(printerIdFileList: { printerId: number; path: string }[], requestKey?: string): Promise<any> {
+    return this.powerDispatchService.remote(printerIdFileList, requestKey);
   }
 }

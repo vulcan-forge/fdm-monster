@@ -19,6 +19,9 @@ export function registerTask(task: any, preset: TimingPreset, milliseconds = 0, 
 export class ServerTasks {
   public static readonly SERVER_BOOT_TASK = registerTask(DITokens.bootTask, TaskPresets.PERIODIC_DISABLED, 5000, false);
   public static readonly BOOT_TASKS = [
+    registerTask(DITokens.changeLogTask, TaskPresets.PERIODIC, 10000, true),
+    registerTask(DITokens.flowqFeederTask, TaskPresets.PERIODIC, 2000, true),
+    registerTask(DITokens.powerDispatchTask, TaskPresets.PERIODIC, 30000, false),
     registerTask(DITokens.softwareUpdateTask, TaskPresets.RUNDELAYED, 1500),
     registerTask(DITokens.clientDistDownloadTask, TaskPresets.RUNONCE),
     registerTask(DITokens.socketIoTask, TaskPresets.PERIODIC, 500),

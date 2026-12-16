@@ -187,7 +187,9 @@ export class MoonrakerClient {
 
   async postPrintStart(login: LoginDto, filename: string) {
     // will throw 400 if SD busy
-    return this.createClient(login).post<ResultDto<ActionResultDto>>(`printer/print/start?filename=${filename}`);
+    return this.createClient(login).post<ResultDto<ActionResultDto>>(
+      `printer/print/start?filename=${encodeURIComponent(filename)}`,
+    );
   }
 
   async postPrintPause(login: LoginDto) {

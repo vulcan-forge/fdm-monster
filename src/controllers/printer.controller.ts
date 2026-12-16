@@ -31,6 +31,9 @@ import { normalizeUrl } from "@/utils/normalize-url";
 import { defaultHttpProtocol } from "@/utils/url.utils";
 import { getScopedPrinter } from "@/middleware/printer-resolver";
 
+import { ConflictException } from "@/exceptions/runtime.exceptions";
+const clearingPrinters = new Set<number>();
+
 @route(AppConstants.apiRoute + "/printer")
 @before([authenticate(), authorizeRoles([ROLES.OPERATOR, ROLES.ADMIN]), printerResolveMiddleware()])
 export class PrinterController {
@@ -48,6 +51,22 @@ export class PrinterController {
     private readonly floorStore: FloorStore,
   ) {
     this.logger = loggerFactory(PrinterController.name);
+  }
+
+  @POST()
+  @route("/:id/clear-errors")
+  async clearErrors(req: Request, res: Response) {
+    if (!this.printerApi.clearErrors)
+      throw new ConflictException("Remote error clearing is not supported for this printer type.");
+    const { currentPrinterId } = getScopedPrinter(req);
+    if (clearingPrinters.has(currentPrinterId))
+      throw new ConflictException("Error clearing is already in progress for this printer.");
+    clearingPrinters.add(currentPrinterId);
+    try {
+      res.send(await this.printerApi.clearErrors());
+    } finally {
+      clearingPrinters.delete(currentPrinterId);
+    }
   }
 
   @GET()
