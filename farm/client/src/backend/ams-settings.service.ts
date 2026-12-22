@@ -6,7 +6,7 @@ export interface AmsSettings {
   idle: boolean
   revision: string
   autoRefill: boolean | null
-  profiles: { id: string; material: string }[]
+  profiles: { id: string; material: string; label?: string }[]
   slots: (AmsSlot & { locked: boolean; profile: string })[]
 }
 export interface AmsPlan {

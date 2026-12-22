@@ -7,7 +7,9 @@ import type { BambuAmsStatus, BambuPrintOptions } from "./bambu-print-options";
 
 // Bambu Studio resources/profiles/BBL/filament, P1S system presets.
 // Only the server supplies profile identifiers and temperature bounds.
+const plaBasic = { material: "PLA", label: "Bambu PLA Basic", id: "GFA00", setting: "GFSA00", min: 190, max: 240 };
 export const amsProfiles = [
+  plaBasic,
   { material: "PLA", id: "GFL99", setting: "GFSL99", min: 190, max: 240 },
   { material: "PETG", id: "GFG99", setting: "GFSG99", min: 220, max: 270 },
   { material: "ABS", id: "GFB99", setting: "GFSB99", min: 240, max: 280 },
@@ -101,12 +103,24 @@ export function amsSettings(state: PrintData, identity: string) {
   if (!completeBambuAmsReport(ams) || status.slots.length !== 4 || status.slots[0].slot !== 0)
     throw new ConflictException("Connect one four-slot AMS in position A and refresh.");
   const trays = ams!.ams!.find((a) => Number(a.id) === 0)!.tray!;
-  const rfid = /^[0-9a-f]{1,4}$/i.test(ams!.tray_is_bbl_bits || "")
+  const brandBits = /^[0-9a-f]{1,4}$/i.test(ams!.tray_is_bbl_bits || "")
     ? Number.parseInt(ams!.tray_is_bbl_bits!, 16)
     : undefined;
   const slots = status.slots.map((slot) => {
     const tray = trays.find((t) => Number(t.id) === slot.slot)!;
-    const locked = rfid === undefined || !!(rfid & (1 << slot.slot)) || /[^0]/.test(tray.tag_uid || "");
+    // A manual Bambu preset also sets tray_is_bbl_bits. Require an explicit
+    // zero tag ID before editing one, and never override a real spool UUID.
+    const manualBambu =
+      tray.tray_info_idx === plaBasic.id &&
+      tray.tray_type === plaBasic.material &&
+      /^0+$/.test(tray.tag_uid ?? "") &&
+      Number(tray.nozzle_temp_min) === plaBasic.min &&
+      Number(tray.nozzle_temp_max) === plaBasic.max;
+    const locked =
+      brandBits === undefined ||
+      /[^0]/.test(tray.tag_uid || "") ||
+      /[^0]/.test(tray.tray_uuid || "") ||
+      (!!(brandBits & (1 << slot.slot)) && !manualBambu);
     return { ...slot, locked, profile: tray.tray_info_idx || "", color: slot.color.toUpperCase() };
   });
   const autoRefill = status.autoRefill ?? null;

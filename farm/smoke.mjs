@@ -52,7 +52,7 @@ await monitor.initialize({
 });
 for (let scan = 0; scan < 3; scan++) await monitor.checkForUpdates();
 const releases = (await monitor.history()).entries.filter(
-  (entry) => entry.title === "AMS settings for B9, B10 and B11",
+  (entry) => entry.title === "Choose a color for each AMS slot",
 );
 assert.equal(releases.length, 1);
 monitor.close();

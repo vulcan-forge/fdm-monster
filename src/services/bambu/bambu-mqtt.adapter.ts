@@ -405,7 +405,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
       }
       // A firmware report can lag the MQTT publish. Retry only the read, never the write.
       const verify = async (includeSwitch: boolean) => {
-        for (const delay of [250, 1000]) {
+        for (const delay of [300, 1000, 1800]) {
           await new Promise((resolve) => setTimeout(resolve, delay));
           assertTarget();
           const report = await this.readSettingsReport(identity);

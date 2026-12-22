@@ -10,43 +10,33 @@
       <p v-for="result in results" :key="result" role="status">{{ result }}</p>
 
       <template v-if="settings && !review.length">
-        <p>Reported Auto Refill · {{ settings.autoRefill === null ? 'Unknown' : settings.autoRefill ? 'On' : 'Off' }}</p>
-        <p>Expected matches · {{ expectedGroups(settings).join('   /   ') || 'None' }}</p>
-        <p class="hint">Based on the last report. The printer decides which spools can take over. Refresh after replacing a spool.</p>
         <p v-if="!settings.idle" role="alert">Read only while the printer or AMS is busy.</p>
         <fieldset :disabled="busy || !settings.idle">
           <div v-for="slot in settings.slots" :key="slot.slot" class="slot">
-            <strong><i :style="{ background: filamentColor(slot.color) || 'transparent' }" /> {{ slot.slot + 1 }}</strong>
+            <strong>Slot {{ slot.slot + 1 }}</strong>
             <template v-if="!slot.occupied">Empty</template>
             <template v-else-if="slot.locked">
-              <span>{{ slot.material }} · {{ slot.profile }} · {{ filamentColor(slot.color) }}</span>
-              <small>RFID / protected</small>
+              <span>{{ profileName(slot.profile) || slot.material }} · Protected</span>
+              <span class="color"><i :style="{ background: filamentColor(slot.color) }" />{{ colorName(slot.color) || filamentColor(slot.color) }}</span>
             </template>
             <template v-else>
               <select v-model="draft[slot.slot].profile" :aria-label="'Slot ' + (slot.slot + 1) + ' profile'">
-                <option value="">{{ slot.material || 'Select profile' }} {{ slot.profile }}</option>
-                <option v-for="p in settings.profiles" :key="p.id" :value="p.id">Generic {{ p.material }}</option>
+                <option value="" disabled>{{ slot.material || 'Select profile' }} {{ slot.profile }}</option>
+                <option v-for="p in settings.profiles" :key="p.id" :value="p.id">{{ profileName(p.id) }}</option>
               </select>
-              <label class="color">
-                <input type="color" :aria-label="'Slot ' + (slot.slot + 1) + ' color'" :disabled="!draft[slot.slot].profile"
-                  :value="filamentColor(draft[slot.slot].color) || '#000000'"
-                  @input="draft[slot.slot].color = ($event.target as HTMLInputElement).value.slice(1).toUpperCase()" />
-                #{{ draft[slot.slot].color || 'Unset' }}
-              </label>
+              <button type="button" class="color" aria-haspopup="dialog"
+                :aria-label="'Change slot ' + (slot.slot + 1) + ' color'" @click="editing = slot.slot">
+                <i :style="{ backgroundColor: filamentColor(draft[slot.slot].color) }" />
+                {{ colorName(draft[slot.slot].color) || filamentColor(draft[slot.slot].color) || 'Choose' }}
+                <v-icon size="16">edit</v-icon>
+              </button>
             </template>
           </div>
-          <div class="actions">
-            <v-btn v-for="pair in [0, 2]" :key="pair" size="small" variant="outlined"
-              :disabled="!canPair(pair)" @click="pairSlots(pair)">
-              {{ pair === 0 ? '1 + 2 black' : '3 + 4 green' }}
-            </v-btn>
-          </div>
-          <p class="hint">Choose the actual generic profile first. Pair buttons copy the first slot’s profile and set both colors. Leave other profiles unchanged or edit them in Bambu Studio.</p>
           <label class="toggle">
             <input v-model="autoRefill" type="checkbox" :disabled="settings.autoRefill === null" />
             Auto Refill
           </label>
-          <p class="hint">When a spool runs out, the printer can continue with a matching spool.</p>
+          <p class="hint">{{ settings.autoRefill === null ? 'The printer did not report Auto Refill status.' : 'When a spool runs out, the printer automatically switches to another spool with the same profile and color.' }}</p>
           <div v-if="others.length" class="targets">
             <span>Also copy the manual slots and Auto Refill to</span>
             <label v-for="other in others" :key="other.id">
@@ -62,7 +52,7 @@
         <div v-for="item in review" :key="item.id" class="review">
           <strong>{{ item.name }}</strong>
           <div v-for="s in item.plan.slots" :key="s.slot">
-            Slot {{ s.slot + 1 }} · Generic {{ profileName(s.profile) }} · <i :style="{ background: '#' + s.color }" /> #{{ s.color }}
+            Slot {{ s.slot + 1 }} · {{ profileName(s.profile) }} · <i :style="{ background: '#' + s.color }" /> {{ colorName(s.color) || filamentColor(s.color) }}
           </div>
           <div v-if="item.plan.autoRefill !== undefined">Auto Refill · {{ item.plan.autoRefill ? 'On' : 'Off' }}</div>
         </div>
@@ -71,8 +61,10 @@
         <v-btn v-if="review.length" variant="text" :disabled="busy" @click="review = []">Back</v-btn>
         <v-btn v-else variant="text" :disabled="busy" @click="refresh">Refresh</v-btn>
         <v-btn v-if="review.length" color="primary" :disabled="busy" @click="save">Apply to {{ review.map(r => r.name).join(', ') }}</v-btn>
-        <v-btn v-else-if="settings" color="primary" :disabled="busy || !settings.idle" @click="prepare">Review changes</v-btn>
+        <v-btn v-else-if="settings" color="primary" :disabled="busy || !settings.idle" @click="prepare">{{ needsReview ? 'Review changes' : 'Save' }}</v-btn>
       </footer>
+      <AmsColorPicker v-if="editing !== null" :printer="printer.name" :slot="editing"
+        :color="draft[editing].color" @cancel="editing = null" @choose="chooseColor" />
     </section>
   </v-dialog>
 </template>
@@ -80,7 +72,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { AmsSettingsService, type AmsSettings, type AmsPlan } from '@/backend/ams-settings.service'
-import { draftSlots, expectedGroups, planSettings } from '@/models/ams-settings.model'
+import { colorName, draftSlots, planSettings } from '@/models/ams-settings.model'
+import AmsColorPicker from './AmsColorPicker.vue'
 import { filamentColor } from '@/models/filament-selection.model'
 import type { PrinterDto } from '@/models/printers/printer.model'
 import { isConfiguredAmsPrinter } from '@/shared/ams-printer-scope'
@@ -99,20 +92,23 @@ const busy = ref(false)
 const error = ref('')
 const review = ref<{ id: number; name: string; plan: AmsPlan }[]>([])
 const results = ref<string[]>([])
-const profileName = (id: string) => settings.value?.profiles.find(p => p.id === id)?.material
+const editing = ref<number | null>(null)
+const needsReview = computed(() => extra.value.length > 0 || draft.value.some(s =>
+  s.profile && s.profile !== settings.value?.slots[s.slot].profile))
+function profileName(id: string) {
+  const preset = settings.value?.profiles.find(p => p.id === id)
+  return preset && (preset.label || 'Generic ' + preset.material)
+}
 
 function close() {
   if (!busy.value) emit('close')
 }
-function canPair(index: number) {
-  return !!draft.value[index]?.profile && settings.value?.slots.slice(index, index + 2).every(s => s.occupied && !s.locked)
-}
-function pairSlots(index: number) {
-  if (!canPair(index)) return
-  for (const s of draft.value.slice(index, index + 2)) {
-    s.profile = draft.value[index].profile
-    s.color = index === 0 ? '000000' : '00AE42'
-  }
+function chooseColor(color: string) {
+  if (editing.value === null) return
+  draft.value[editing.value].color = color
+  editing.value = null
+  error.value = ''
+  results.value = []
 }
 function load(value: AmsSettings) {
   settings.value = value
@@ -154,6 +150,7 @@ async function prepare() {
     }))
     review.value = plans.filter(r => r.plan.slots.length || r.plan.autoRefill !== undefined)
     if (!review.value.length) error.value = 'No changes to apply.'
+    else if (!needsReview.value) await save()
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not prepare settings. Refresh and try again.'
   } finally {
@@ -167,7 +164,7 @@ async function save() {
     try {
       const updated = await AmsSettingsService.save(item.id, item.plan)
       if (item.id === props.printer.id) load(updated)
-      return item.name + ' · Settings confirmed. Expected matches · ' + (expectedGroups(updated).join(' / ') || 'None')
+      return item.name + ' · Settings confirmed'
     } catch {
       if (item.id === props.printer.id) settings.value = undefined
       return item.name + ' · Not confirmed. Some changes may have applied. Open this printer and refresh before retrying.'
@@ -181,7 +178,7 @@ async function save() {
 
 <style scoped>
 .ams-panel { padding: 24px; border-radius: 14px; overflow: auto; max-height: 90dvh; background: rgb(var(--v-theme-surface)); color: rgb(var(--v-theme-on-surface)); font-size: 14px; }
-header, footer, .actions, .targets, .toggle, .color { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+header, footer, .targets, .toggle, .color { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 header { justify-content: space-between; margin-bottom: 12px; }
 h2 { font-size: 20px; }
 footer { justify-content: flex-end; margin-top: 20px; }
@@ -193,9 +190,13 @@ p, .review { margin: 7px 0; }
 .slot, .review { padding: 10px 0; border-top: 1px solid #818e884d; }
 select { padding: 7px; appearance: auto; border: 1px solid #818e88; border-radius: 6px; color: inherit; background: rgb(var(--v-theme-surface)); min-width: 0; }
 input { appearance: auto; cursor: pointer; vertical-align: middle; }
-input[type=color] { width: 38px; height: 32px; }
-i { display: inline-block; width: 17px; height: 17px; border: 1px solid #999; border-radius: 50%; vertical-align: middle; margin-right: 5px; }
-.actions, .targets, .toggle { margin-top: 16px; }
+.color { gap: 8px; }
+.color i:not(.v-icon) { width: 24px; height: 24px; margin: 0; }
+button.color { cursor: pointer; padding: 7px 10px; border: 1px solid #818e8880; border-radius: 7px; }
+button.color:hover { border-color: currentColor; }
+button.color:disabled { cursor: default; opacity: .7; }
+i:not(.v-icon) { display: inline-block; width: 17px; height: 17px; border: 1px solid #999; border-radius: 50%; vertical-align: middle; margin-right: 5px; }
+.targets, .toggle { margin-top: 16px; }
 .toggle { font-weight: 600; }
 @media (max-width: 540px) {
   .ams-panel { padding: 16px; }

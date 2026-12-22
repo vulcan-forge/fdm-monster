@@ -1,38 +1,39 @@
 # AMS settings for B9, B10 and B11
 
-## Set up the two pairs
+## Choose a slot color
 
 1. On the printer grid, open **… → AMS settings** on an idle printer. Confirm the
    name and the physical order of all four spools. The editor reads the printer
    when opened. **Refresh** discards unsaved changes.
-2. For manual spools, select the actual Generic PLA, PETG, ABS or ASA profile.
-   **1 + 2 black** copies slot 1's profile to slot 2 and sets both to #000000.
-   **3 + 4 green** copies slot 3's profile to slot 4 and sets both to #00AE42.
-   Use the color pickers for another shade. Both members must match.
-3. Turn on **Auto Refill**. Leave the other printers unchecked for a single
+2. Select the actual profile for each manual spool. Click its color and
+   tap a named color button. Only that slot changes in the draft. Choose the
+   same color and profile for matching spools.
+3. Turn **Auto Refill** on for backups or off for independent slots. Leave the other printers unchecked for a single
    printer. Checking another printer copies all supported manual assignments
    and the switch, including unchanged source values. The review lists only
    differences. Check every destination against its physical spools.
-4. Choose **Review changes** and check the printer names, profiles and colors.
-   **Apply** sends each printer its own changes. Confirm the readback shows
-   Auto Refill on and expected matches **1 ↔ 2** and **3 ↔ 4**.
+4. Choose **Save**. For profile changes or multiple printers, choose
+   **Review changes** and check the printer names, profiles and colors.
+   **Apply** sends each printer its own changes. Check for **Settings confirmed**.
 5. In **Choose print filament**, select AMS and map each sliced filament to
-   one starting slot, such as 1 for black and 3 for green. Either member of
-   each pair can be the starting slot. Replenish empty slots between jobs.
+   one starting slot. Any compatible spool can be a backup, regardless of
+   position. Replenish empty slots between jobs.
 
-RFID spools, unknown RFID status and empty slots are protected. For RFID, check
-the detected preset and color. Use Bambu Studio for other profiles. Never
-relabel physically different materials to force them into a group. A missing
-Auto Refill report disables the switch. A missing profile, color or temperature
-range prevents a predicted match.
+The editor supports Generic PLA, PETG, ABS and ASA, plus untagged Bambu PLA
+Basic. The latter can set the printer's Bambu brand flag even for a manual
+spool. Editing a branded slot requires a supported preset and nozzle range,
+an explicit zero tag ID and no active spool UUID. RFID spools and empty
+slots remain protected. Use Bambu Studio for other profiles. A missing
+Auto Refill report disables the switch.
 
 ## What the printer controls
 
-The firmware handles mid-print runout. FDM Monster edits the slot metadata and
-the printer-wide switch. Expected matches are inferred from the reported preset,
-material, exact RGBA color and nozzle range. These are not firmware-confirmed
-pair assignments. Three identical spools could form one group. Confirm actual
-groups in Bambu Studio before relying on unattended operation.
+The printer handles mid-print runout. With Auto Refill enabled, it looks for
+another compatible spool when the current spool runs out. No pair setup is
+needed. Use the same profile and exact color for identical spools. Similar
+shades can have different values. Never relabel different materials to force
+a match. FDM Monster checks the preset, material, exact RGBA color and nozzle
+range when looking for a replacement at job start.
 
 For new AMS selections made with Auto Refill on, the job stores an optional
 `refillKeys` array aligned with the original sliced filament indices. Each key

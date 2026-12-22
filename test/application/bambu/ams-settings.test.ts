@@ -80,6 +80,49 @@ describe("Farm AMS settings", () => {
     ]);
   });
 
+  it("edits untagged Bambu PLA Basic without changing the material or temperature range", () => {
+    const state = report();
+    state.ams.tray_is_bbl_bits = "f";
+    for (const tray of state.ams.ams[0].tray) tray.tray_info_idx = "GFA00";
+    const settings = amsSettings(state, "B10");
+    expect(settings.slots.every((slot) => !slot.locked)).toBe(true);
+    const plan = { revision: settings.revision, slots: [{ slot: 2, profile: "GFA00", color: "123ABC" }] };
+    expect(planAmsEdit(settings, amsEditSchema.parse(plan))).toEqual([
+      expect.objectContaining({
+        tray_id: 2,
+        tray_info_idx: "GFA00",
+        setting_id: "GFSA00",
+        tray_type: "PLA",
+        tray_color: "123ABCFF",
+        nozzle_temp_min: 190,
+        nozzle_temp_max: 240,
+      }),
+    ]);
+    for (const patch of [
+      { tag_uid: "000123" },
+      { tag_uid: undefined },
+      { tray_uuid: "00000089" },
+      { nozzle_temp_max: "250" },
+    ]) {
+      const changed = structuredClone(state);
+      Object.assign(changed.ams.ams[0].tray[2], patch);
+      const live = amsSettings(changed, "B10");
+      expect(live.slots[2].locked).toBe(true);
+      expect(() => planAmsEdit(live, { ...plan, revision: live.revision })).toThrow(/manual slots/);
+    }
+  });
+
+  it("finds matching filament in any slot, including nonadjacent spools", () => {
+    const state = report();
+    const trays = state.ams.ams[0].tray;
+    trays[0].tray_color = trays[3].tray_color = "9A42BEFF";
+    const key = refillStatus(state, 1).slots[3].spoolKey!;
+    state.ams.tray_exist_bits = "7";
+    expect(
+      resolveRefill({ filamentSource: "ams", amsMapping: [3], refillKeys: [key] }, refillStatus(state, 2)).amsMapping,
+    ).toEqual([0]);
+  });
+
   it("rejects stale, empty, RFID, unavailable and busy edits", () => {
     const state = report();
     const old = edit(state);

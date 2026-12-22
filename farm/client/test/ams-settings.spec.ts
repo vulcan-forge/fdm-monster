@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { draftSlots, expectedGroups, planSettings } from '@/models/ams-settings.model'
+import { draftSlots, planSettings } from '@/models/ams-settings.model'
 import { initialFilamentChoice, selectedPrintOptions } from '@/models/filament-selection.model'
 import type { AmsSettings } from '@/backend/ams-settings.service'
 
@@ -15,12 +15,13 @@ function settings(): AmsSettings {
 }
 
 describe('Farm AMS settings', () => {
-  it('groups exact spools, never empty trays or missing profiles', () => {
+  it('only sends the edited slot and keeps its profile and refill setting', () => {
     const s = settings()
-    expect(expectedGroups(s)).toEqual(['1 ↔ 2', '3 ↔ 4'])
-    s.slots[0].occupied = false
-    s.slots[3].spoolKey = undefined
-    expect(expectedGroups(s)).toEqual([])
+    const draft = draftSlots(s)
+    draft[2].color = '3F1562'
+    expect(planSettings(s, draft, true)).toEqual({
+      revision: 'source', slots: [{ slot: 2, profile: 'GFL99', color: '3F1562' }]
+    })
   })
 
   it('compares each destination separately and blocks protected or busy targets', () => {

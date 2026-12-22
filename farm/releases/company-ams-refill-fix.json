@@ -1,15 +1,14 @@
 {
-  "featureVersion": "ams-refill-1",
+  "featureVersion": "ams-refill-2",
   "releaseNotes": {
     "major": true,
     "type": "feature",
-    "title": "AMS settings for B9, B10 and B11",
-    "summary": "Review loaded spools and set up automatic filament backup from the printer controls.",
+    "title": "Choose a color for each AMS slot",
+    "summary": "On B9, B10 and B11, click a spool color in AMS settings to change it. Auto Refill finds compatible spools in any slot.",
     "bullets": [
-      "Open AMS settings from the printer’s three-dot menu. Set manual spool profiles and colors or use the black and green pair shortcuts.",
-      "Review changes for each selected printer before applying them. RFID slots stay protected.",
-      "Enable Auto Refill for mid-print runout. The printer chooses matching spools.",
-      "New AMS jobs can use an identical loaded spool if their selected slot is empty when the job starts."
+      "Tap a named color for each slot. Save colors and Auto Refill together.",
+      "Edit manual Bambu PLA Basic spools. RFID-tagged spools stay protected.",
+      "Review profile changes and multi-printer updates before applying them. With Auto Refill on, the printer handles runout automatically."
     ]
   }
 }

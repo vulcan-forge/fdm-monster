@@ -1,14 +1,14 @@
 import type { AmsSettings, AmsPlan } from '@/backend/ams-settings.service'
 
-export function expectedGroups(settings: AmsSettings) {
-  const groups = new Map<string, number[]>()
-  for (const slot of settings.slots) {
-    if (!slot.occupied || !slot.spoolKey) continue
-    const group = groups.get(slot.spoolKey) ?? []
-    group.push(slot.slot + 1)
-    groups.set(slot.spoolKey, group)
-  }
-  return [...groups.values()].filter(group => group.length > 1).map(group => group.join(' ↔ '))
+// Use the same RGB value for each named shade across all slots and printers.
+export const slotColors = {
+  Black: '161616', White: 'FFFFFF', Red: 'F72323', Green: '00AE42',
+  Blue: '0A2989', Yellow: 'F4EE2A', Orange: 'FF6A13', Purple: '5E43B7',
+  Pink: 'F55A74', Brown: '9D432C', Gray: '8E9089', Silver: 'A6A9AA'
+}
+
+export function colorName(color: string) {
+  return Object.entries(slotColors).find(([, hex]) => hex === color.slice(0, 6))?.[0]
 }
 
 export function draftSlots(settings: AmsSettings) {
