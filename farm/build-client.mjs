@@ -1,6 +1,7 @@
 // Overlay only the farm changes on the matching upstream client source.
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,6 +28,7 @@ if (execFileSync("git", ["rev-parse", "HEAD"], { cwd: client, encoding: "utf8" }
   throw new Error("Unexpected upstream dashboard revision");
 }
 cpSync(join(root, "farm/client/src"), join(client, "src"), { recursive: true });
+if (process.argv.includes("--test")) cpSync(join(root, "farm/client/test"), join(client, "test"), { recursive: true });
 
 function yarn(...args) {
   execFileSync(process.execPath, [".yarn/releases/yarn-4.14.1.cjs", ...args], {
@@ -39,3 +41,11 @@ yarn("install", "--immutable");
 yarn("build");
 if (process.argv.includes("--test")) yarn("vitest", "run", "--environment", "jsdom");
 cpSync(join(client, "dist"), join(root, "dist/farm-client"), { recursive: true });
+// The monitor publishes the entry only after the matching dashboard is served.
+const manifest = "company-ams-refill-fix.json";
+const release = JSON.parse(readFileSync(join(root, "farm/releases", manifest), "utf8"));
+release.clientIndexHash = createHash("sha256")
+  .update(readFileSync(join(client, "dist/index.html")))
+  .digest("hex");
+mkdirSync(join(root, "dist/farm-releases"), { recursive: true });
+writeFileSync(join(root, "dist/farm-releases", manifest), JSON.stringify(release, null, 2) + "\n");

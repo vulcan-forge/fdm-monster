@@ -1,5 +1,6 @@
 // Run a fresh, isolated boot without loading the farm database or scheduling jobs.
-import { mkdtempSync, readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { strict as assert } from "node:assert";
@@ -32,6 +33,29 @@ for (const [, path] of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) {
 }
 const history = await container.resolve("changeLogService").history();
 assert.ok(history.entries.length);
+// Simulate publishing the matching dashboard and metadata in a separate, disposable store.
+const { ChangeLogService } = await import("../dist/services/change-log/change-log.service.js");
+const { LoggerFactory } = await import("../dist/handlers/logger-factory.js");
+const monitor = new ChangeLogService(LoggerFactory());
+const clientPath = join(dir, "release-preview");
+cpSync(new URL("../dist/farm-client", import.meta.url), join(clientPath, "dist"), { recursive: true });
+cpSync(new URL("../dist/farm-releases", import.meta.url), clientPath, { recursive: true });
+cpSync(
+  new URL("../node_modules/@fdm-monster/client-next/package.json", import.meta.url),
+  join(clientPath, "package.json"),
+);
+await monitor.initialize({
+  basePath: join(dir, "preview-log"),
+  clientPath,
+  serverPath: fileURLToPath(new URL("../", import.meta.url)),
+  settleMs: 0,
+});
+for (let scan = 0; scan < 3; scan++) await monitor.checkForUpdates();
+const releases = (await monitor.history()).entries.filter(
+  (entry) => entry.title === "AMS settings for B9, B10 and B11",
+);
+assert.equal(releases.length, 1);
+monitor.close();
 const state = await container.resolve("powerService").state();
 assert.equal(state.enabled, false);
 assert.equal(state.attempts.length, 0);

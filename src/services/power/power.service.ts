@@ -575,6 +575,7 @@ export class PowerService {
                 job.sourceJobId ?? null,
                 job.printOptions?.filamentSource ?? null,
                 job.printOptions?.amsMapping ?? null,
+                job.printOptions?.refillKeys ?? null,
               ]),
             )
             .sort()

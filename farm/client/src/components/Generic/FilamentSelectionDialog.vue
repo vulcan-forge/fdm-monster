@@ -13,6 +13,7 @@
         <template v-if="choice.source === 'ams'">
           <p v-if="!choice.printer.ams.connected" class="filament-warning" role="alert">AMS is not connected. Check the printer before continuing.</p>
           <p v-else class="filament-caption">{{ choice.printer.ams.slots.filter(slot => slot.occupied).length }} loaded slots. The printer loads the selected filament when the job starts.</p>
+          <p v-if="choice.printer.ams.autoRefill" class="filament-caption">Auto Refill is on. If a starting slot empties before dispatch, only a spool with the same known profile, color and temperature range can replace it.</p>
           <div v-for="filament in choice.printer.filaments" :key="filament.id" class="filament-row">
             <label :for="`filament-${choice.printer.printerId}-${filament.id}`"><span class="color-dot" :style="{ background: filamentColor(filament.color) || '#777' }" />Sliced filament {{ filament.id + 1 }} · {{ filament.type }} <span class="filament-color">{{ filamentColor(filament.color) }}</span></label>
             <select :id="`filament-${choice.printer.printerId}-${filament.id}`" v-model="choice.slots[filament.id]" :disabled="!choice.printer.ams.connected">

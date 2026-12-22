@@ -52,6 +52,7 @@ export interface PrintData {
   stg_cur?: number;
   print_type?: string;
   home_flag?: number;
+  cfg?: string;
   mc_print_line_number?: string;
   mc_print_sub_stage?: number;
   sdcard?: boolean;

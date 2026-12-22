@@ -16,6 +16,7 @@ import { ConflictException } from "@/exceptions/runtime.exceptions";
 import type { ExternalSpoolMapping } from "./bambu-external-spool";
 import { bambuAmsStatus, completeBambuAmsReport, mergeBambuAms } from "./bambu-ams";
 import type { BambuAmsStatus, BambuPrintOptions } from "./bambu-print-options";
+import { amsSettings, confirmedSlots, planAmsEdit, refillStatus, type AmsEdit } from "./bambu-ams-settings";
 
 export const bambuEvent = (event: string) => `bambu.${event}`;
 
@@ -77,6 +78,8 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   private statusWaiters = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
   private amsWaiters = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
   private lastAmsReportTimestamp: number | null = null;
+  private editingAms = false;
+  private settingsReport?: (report: PrintData | null) => void;
   private pendingPrintStart: {
     sequenceId: string;
     filename: string;
@@ -352,7 +355,83 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
           });
       });
     }
-    return bambuAmsStatus(this.lastState?.ams, this.lastAmsReportTimestamp);
+    return refillStatus(this.lastState!, this.lastAmsReportTimestamp);
+  }
+
+  // Require a complete post-request report. A command echo or cached delta cannot verify a write.
+  private async readSettingsReport(identity: string) {
+    if (this.settingsReport || !this.mqttClient?.connected)
+      throw new ConflictException("AMS is disconnected or another refresh is pending.");
+    const state = await new Promise<PrintData>((resolve, reject) => {
+      const finish = (report: PrintData | null) => {
+        if (this.settingsReport !== finish) return;
+        clearTimeout(timer);
+        this.settingsReport = undefined;
+        if (report) resolve(report);
+        else reject(new ConflictException("No fresh AMS confirmation. Refresh before retrying."));
+      };
+      const timer = setTimeout(() => finish(null), 8000);
+      this.settingsReport = finish;
+      void this.sendPushallCommand().catch(() => finish(null));
+    });
+    return amsSettings(state, identity);
+  }
+
+  async configureAms(identity: string, assertTarget: () => void, edit?: AmsEdit) {
+    if (this.editingAms || this.settingsReport) throw new ConflictException("AMS settings are busy.");
+    assertTarget();
+    if (!edit) return this.readSettingsReport(identity);
+    this.editingAms = true;
+    try {
+      const checkIdle = () => {
+        assertTarget();
+        if (
+          this.pendingPrintStart ||
+          this.clearingErrors ||
+          !this.lastState ||
+          !amsSettings(this.lastState, identity).idle
+        )
+          throw new ConflictException("Wait until the printer and AMS are idle.");
+      };
+      let current = await this.readSettingsReport(identity);
+      const commands = planAmsEdit(current, edit);
+      for (const command of commands) {
+        checkIdle();
+        const live = amsSettings(this.lastState!, identity);
+        const slot = live.slots[command.slot_id];
+        if (!slot.occupied || slot.locked || JSON.stringify(slot) !== JSON.stringify(current.slots[command.slot_id]))
+          throw new ConflictException("The target spool changed. Refresh the AMS.");
+        await this.sendCommand({ print: { ...command, sequence_id: String(this.sequenceIdCounter++) } });
+      }
+      // A firmware report can lag the MQTT publish. Retry only the read, never the write.
+      const verify = async (includeSwitch: boolean) => {
+        for (const delay of [250, 1000]) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          assertTarget();
+          const report = await this.readSettingsReport(identity);
+          if (confirmedSlots(report, commands) && (!includeSwitch || report.autoRefill === edit.autoRefill))
+            return report;
+        }
+        throw new ConflictException("AMS settings were not confirmed. Refresh and check each slot.");
+      };
+      if (commands.length) current = await verify(false);
+      if (edit.autoRefill !== undefined && edit.autoRefill !== current.autoRefill) {
+        checkIdle();
+        if (current.autoRefill === null || !confirmedSlots(amsSettings(this.lastState!, identity), commands))
+          throw new ConflictException("AMS changed before Auto Refill could be updated. Refresh the printer.");
+        await this.sendCommand({
+          print: {
+            command: "print_option",
+            auto_switch_filament: edit.autoRefill,
+            sequence_id: String(this.sequenceIdCounter++),
+          },
+        });
+        current = await verify(true);
+      }
+      return current;
+    } finally {
+      this.editingAms = false;
+    }
   }
 
   private usesAms(amsMapping?: number[], filamentSource?: BambuPrintOptions["filamentSource"]): boolean {
@@ -554,6 +633,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
   }
 
   assertCanStartPrint(amsMapping?: number[], filamentSource?: BambuPrintOptions["filamentSource"]): void {
+    if (this.editingAms) throw new ConflictException("Wait for the AMS settings update before starting a print.");
     const useAms = this.usesAms(amsMapping, filamentSource);
     if (this.pendingPrintStart)
       throw new ConflictException("A print-start request is already awaiting confirmation. Do not submit it again.");
@@ -951,6 +1031,8 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
         )
           delete this.lastState.mc_remaining_time;
         this.lastMessageReceivedTimestamp = Date.now();
+        if (this.settingsReport && payload.print.gcode_state && completeBambuAmsReport(payload.print.ams))
+          this.settingsReport(payload.print);
         if (
           payload.print.ams?.ams_exist_bits !== undefined &&
           payload.print.ams?.tray_exist_bits !== undefined &&
@@ -1002,6 +1084,7 @@ export class BambuMqttAdapter implements IWebsocketAdapter {
 
   private clearAmsStatus(): void {
     if (this.lastState) delete this.lastState.ams;
+    this.settingsReport?.(null);
     this.lastAmsReportTimestamp = null;
     for (const waiter of this.amsWaiters)
       waiter.reject(

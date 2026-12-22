@@ -164,7 +164,9 @@
       </div>
 
 
+      <v-btn v-if="canManageAms" block variant="text" size="small" @click.stop="amsOpen = true">AMS settings</v-btn>
 </v-card></v-menu></footer>
+<AmsSettingsDialog v-if="amsOpen && canManageAms" :key="printer.id" :printer="printer" @close="amsOpen = false" />
 </template><div v-else class="empty-printer-cell"><PrinterCreateAction :floor-id="floorStore.selectedFloor?.id" :floor-x="x" :floor-y="y" :is-first-time="isFirstTile && noPrintersExist"/></div>
 </v-card></div>
 </template>
@@ -191,6 +193,8 @@ import sovolImage from '@/assets/printers/sv08-max.png'
 import { BambuType, MoonrakerType } from '@/shared/printer-types.constants'
 import { usePowerStore } from '@/store/power.store'
 import PrinterFeederStatus from './PrinterFeederStatus.vue'
+import AmsSettingsDialog from './AmsSettingsDialog.vue'
+import { isConfiguredAmsPrinter } from '@/shared/ams-printer-scope'
 import { hasFlowqFeeder } from '@/shared/flowq-printer.constants'
 import { useBedCheckStore } from '@/store/bed-check.store'
 import { useAuthStore } from '@/store/auth.store'
@@ -218,6 +222,9 @@ const router = useRouter()
 const power = usePowerStore()
 const bedCheck = useBedCheckStore()
 const bedCheckAuth = useAuthStore(), bedCheckProfile = useProfileStore()
+const amsOpen = ref(false)
+const canManageAms = computed(() => isConfiguredAmsPrinter(props.printer) &&
+  (bedCheckAuth.loginRequired === false || bedCheckProfile.roles.some(role => role === 'ADMIN' || role === 'OPERATOR')))
 const isBedCheckPilot = computed(() => props.printer?.id === 3 && props.printer.printerType === BambuType &&
   (bedCheckAuth.loginRequired === false || bedCheckProfile.roles.some(role => role === 'ADMIN' || role === 'OPERATOR')))
 

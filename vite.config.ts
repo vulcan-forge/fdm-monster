@@ -69,6 +69,7 @@ export default defineConfig({
       include: ["src/**/*.ts"],
       exclude: ["**/node_modules/**", "test/**", "coverage/**", "docker/**", "media/**", "setups/**"],
     },
-    exclude: ["**/.build/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", "setups/**"],
+    // Dashboard overlay specs run against the pinned Vue client via farm/build-client.mjs --test.
+    exclude: ["farm/client/test/**", "**/.build/**", "**/node_modules/**", "**/dist/**", "**/coverage/**", "setups/**"],
   },
 });

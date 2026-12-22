@@ -47,6 +47,13 @@ images, deployment receipts and uploaded files outside the repository.
 - Keep the existing database and media paths. Preserve the power, clearance,
   camera, alarm and change-log stores. Preserve the local release manifests.
 
+## AMS settings
+
+See [AMS setup and verification](ams-refill.md) for the B9, B10 and B11 slot
+editor, Auto Refill, queue behavior and supervised rollout checks. The client
+build packages the matching change-log manifest in `dist/farm-releases`.
+Publish it alongside the matching dashboard as described in that guide.
+
 ## Deployment
 
 A Git push does not switch a running service. Build in a separate checkout and

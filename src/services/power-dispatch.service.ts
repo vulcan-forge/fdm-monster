@@ -12,6 +12,7 @@ import { PrinterApiFactory } from "./printer-api.factory";
 import { PrinterCache } from "@/state/printer.cache";
 import { PrinterSocketStore } from "@/state/printer-socket.store";
 import { BambuMqttAdapter } from "./bambu/bambu-mqtt.adapter";
+import { resolveRefill } from "./bambu/bambu-ams-settings";
 import { MoonrakerClient } from "./moonraker/moonraker.client";
 import { FileStorageService } from "./file-storage.service";
 import { FileAnalysisService } from "./file-analysis.service";
@@ -283,7 +284,7 @@ export class PowerDispatchService {
     if (job.remotePath) assertPrintFilename(job.remotePath);
     await this.bedClearService.assertCanStart(job.printerId);
     const p = this.printerCache.getCachedPrinterOrThrow(job.printerId);
-    const printOptions = this.printOptionsFor(job.printerId, job.printOptions);
+    let printOptions = this.printOptionsFor(job.printerId, job.printOptions);
     if (!p.enabled) throw new ConflictException(`${p.name} is disabled.`);
     if (job.sourceJobId) {
       const source = await this.printJobService.getJobByIdOrFail(job.sourceJobId);
@@ -300,6 +301,7 @@ export class PowerDispatchService {
       if (!(socket instanceof BambuMqttAdapter)) throw new ConflictException(`${p.name} is disconnected.`);
       if (isConfiguredAmsPrinter(p)) {
         const ams = await socket.getAmsStatus();
+        if (printOptions?.refillKeys) printOptions = resolveRefill(printOptions, ams);
         if (!printOptions && ams.connected)
           throw new ConflictException(`${p.name}: choose AMS or External spool and select filament before printing.`);
         if (printOptions && job.localPath)
@@ -420,6 +422,7 @@ export class PowerDispatchService {
               value.path,
               options?.filamentSource ?? null,
               options?.amsMapping ?? null,
+              options?.refillKeys ?? null,
             ]);
           })
           .sort()

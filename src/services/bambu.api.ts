@@ -29,6 +29,7 @@ import {
 import type { BambuAmsStatus, BambuPrintOptions } from "./bambu/bambu-print-options";
 import { ConflictException } from "@/exceptions/runtime.exceptions";
 import { scopedBambuPrintOptions } from "./bambu/bambu-ams-scope";
+import { resolveRefill } from "./bambu/bambu-ams-settings";
 
 const defaultLog = { adapter: "bambu-lab" };
 
@@ -177,12 +178,11 @@ export class BambuApi implements IPrinterApi {
     this.uploadedProject = undefined;
     const project = uploaded?.remotePath === path ? uploaded.project : await this.printProject(path);
     this.assertFilamentSource(options);
-    if (this.amsSelectionEnabled)
-      validateBambuPrintSelection(
-        project,
-        options,
-        options?.filamentSource === "ams" ? await mqttAdapter.getAmsStatus() : undefined,
-      );
+    if (this.amsSelectionEnabled) {
+      const ams = options?.filamentSource === "ams" ? await mqttAdapter.getAmsStatus() : undefined;
+      if (options?.refillKeys && ams) options = resolveRefill(options, ams);
+      validateBambuPrintSelection(project, options, ams);
+    }
     this.logger.log(`Selected sliced plate ${project.plateNumber} for ${path}`, this.logMeta());
     if (options)
       await mqttAdapter.startPrint(
@@ -330,7 +330,7 @@ export class BambuApi implements IPrinterApi {
 
   async uploadFile(input: UploadFileInput): Promise<void> {
     const validated = uploadFileInputSchema.parse(input);
-    const printOptions = scopedBambuPrintOptions(validated.printOptions, this.amsSelectionEnabled);
+    let printOptions = scopedBambuPrintOptions(validated.printOptions, this.amsSelectionEnabled);
 
     this.logger.log(`Uploading file: ${validated.fileName} (${validated.contentLength} bytes)`, this.logMeta());
 
@@ -338,6 +338,7 @@ export class BambuApi implements IPrinterApi {
       this.uploadedProject = undefined;
       if (validated.startPrint) {
         this.assertFilamentSource(printOptions);
+        if (printOptions?.refillKeys) printOptions = resolveRefill(printOptions, await this.getAmsStatus());
         await this.getMqttAdapter().preparePrintStart(printOptions?.amsMapping, printOptions?.filamentSource);
       }
       const localPath = (validated.stream as unknown as { path?: unknown }).path;
